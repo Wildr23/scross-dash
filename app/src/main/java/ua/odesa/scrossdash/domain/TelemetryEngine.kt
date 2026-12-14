@@ -29,19 +29,26 @@ class TelemetryEngine(
     private val expenseStore: ExpenseStore? = null,
     private val onAutoRefuelDetected: ((AutoRefuelEvent) -> Unit)? = null,
     private val onCarLocationSampleRequested: (() -> Unit)? = null,
+    private val onHeadlightsAlertChanged: ((active: Boolean, reason: String) -> Unit)? = null,
     private val solarDarknessProvider: (Long) -> Boolean = { SolarTwilightHelper.isNightNow(it) },
     persistenceDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
     companion object {
         // S-Cross OEM float sensor caps near ~94.9% even when filled completely to click-off
         const val FULL_TANK_SENSOR_CEILING_PCT = 93.0f
-        const val MIN_STATIONARY_ANCHOR_SAMPLES = 12
-        const val MIN_STATIONARY_REFUEL_SAMPLES = 15
+        // Real 5-second PID 0x2F samples only (~20-25s at standstill)
+        const val MIN_STATIONARY_ANCHOR_SAMPLES = 4
+        const val MIN_STATIONARY_REFUEL_SAMPLES = 5
         const val REFUEL_SENSOR_JUMP_PCT = 15.0f
+        const val MIN_AVG_CONSUMPTION_DISTANCE_KM = 0.15f
         const val MIN_ARCHIVE_TRIP_DISTANCE_KM = 0.20f
         const val ECU_STANDBY_FINALIZE_SEC = 12.0f
         const val RPM_ZERO_FINALIZE_SEC = 180.0f
+        const val ENGINE_STOPPED_HARD_CAP_MS = 180_000L
         const val OBD_DISCONNECT_TIMEOUT_MS = 60_000L
+        const val HEADLIGHTS_ALERT_COOLDOWN_MS = 30L * 60L * 1000L
+        const val HEADLIGHTS_AUTO_DISMISS_MS = 25_000L
+        const val DEFAULT_HEADLIGHTS_REASON = "Сутінки • Слабке освітлення"
 
         fun computeEffectiveSensorLiters(medianPct: Float, tankCapacity: Float = 47.0f): Float {
             return if (medianPct >= FULL_TANK_SENSOR_CEILING_PCT) {
@@ -52,6 +59,7 @@ class TelemetryEngine(
         }
     }
 
+    private val stateLock = Any()
     private val scope = CoroutineScope(SupervisorJob() + persistenceDispatcher)
     private val dbMutex = Mutex()
 
@@ -100,6 +108,7 @@ class TelemetryEngine(
     private var isAaProjectionActive = false
     private var isEcuAwake = false
     private var obdDisconnectedSinceMs = 0L
+    private var lastRunningEngineTimestampMs = 0L
 
     // Rolling score accumulators (Eco starts at 0f Toyota-style, Care starts at 100f protection index)
     private var ecoAccelScore = 0f
@@ -120,94 +129,173 @@ class TelemetryEngine(
     // Auto-Headlights opt-in check (solar twilight/night + carContext.isDarkMode)
     private var isCarContextDarkMode = false
     private var drivingInDarknessSec = 0f
+    private var headlightsSuppressedForTrip = false
+    private var headlightsDismissedAtMs = Long.MIN_VALUE
+    private var headlightsAlertShownAtMs = 0L
 
     fun updateConnectionStatus(connected: Boolean, demo: Boolean, message: String) {
-        _state.value = _state.value.copy(
-            isConnected = connected,
-            isDemoMode = demo,
-            statusMessage = message
-        )
+        synchronized(stateLock) {
+            _state.value = _state.value.copy(
+                isConnected = connected,
+                isDemoMode = demo,
+                statusMessage = message
+            )
+        }
     }
 
     fun updateDtcCodes(codes: List<String>) {
-        _state.value = _state.value.copy(dtcCodes = codes)
+        synchronized(stateLock) {
+            _state.value = _state.value.copy(dtcCodes = codes)
+        }
         if (codes.isNotEmpty()) {
             csvLogger?.logEvent("DTC_READ:${codes.joinToString(";")}")
         }
     }
 
     fun updateCarContextDarkMode(isDarkMode: Boolean) {
-        isCarContextDarkMode = isDarkMode
-        if (isDarkMode) {
-            _state.value = _state.value.copy(headlightsAlert = false)
-            drivingInDarknessSec = 0f
+        var notifyCleared = false
+        synchronized(stateLock) {
+            isCarContextDarkMode = isDarkMode
+            if (isDarkMode) {
+                if (_state.value.headlightsAlert) {
+                    _state.value = _state.value.copy(headlightsAlert = false, headlightsAlertReason = "")
+                    notifyCleared = true
+                }
+                drivingInDarknessSec = 0f
+                headlightsAlertShownAtMs = 0L
+            }
+        }
+        if (notifyCleared) {
+            onHeadlightsAlertChanged?.invoke(false, "")
         }
     }
 
-    fun dismissHeadlightsAlert() {
-        _state.value = _state.value.copy(headlightsAlert = false)
-        drivingInDarknessSec = 0f
+    fun dismissHeadlightsAlert(nowMs: Long = System.currentTimeMillis()) {
+        var notifyCleared = false
+        synchronized(stateLock) {
+            headlightsSuppressedForTrip = true
+            headlightsDismissedAtMs = nowMs
+            headlightsAlertShownAtMs = 0L
+            drivingInDarknessSec = 0f
+            if (_state.value.headlightsAlert) {
+                _state.value = _state.value.copy(headlightsAlert = false, headlightsAlertReason = "")
+                notifyCleared = true
+            }
+        }
+        if (notifyCleared) {
+            onHeadlightsAlertChanged?.invoke(false, "")
+        }
+    }
+
+    fun isHeadlightsAlertSuppressed(nowMs: Long = System.currentTimeMillis()): Boolean = synchronized(stateLock) {
+        isHeadlightsSuppressedLocked(nowMs)
+    }
+
+    private fun isHeadlightsSuppressedLocked(nowMs: Long): Boolean {
+        if (headlightsSuppressedForTrip) return true
+        return headlightsDismissedAtMs != Long.MIN_VALUE &&
+            (nowMs - headlightsDismissedAtMs) in 0L until HEADLIGHTS_ALERT_COOLDOWN_MS
     }
 
     fun setAndroidAutoProjectionActive(active: Boolean) {
-        isAaProjectionActive = active
+        synchronized(stateLock) {
+            isAaProjectionActive = active
+        }
     }
 
-    fun isTripActiveNow(): Boolean = isTripActive
+    fun isTripActiveNow(): Boolean = synchronized(stateLock) { isTripActive }
 
-    fun isObdConnectedAndAwake(): Boolean =
+    fun isObdConnectedAndAwake(): Boolean = synchronized(stateLock) {
         _state.value.isConnected && !_state.value.isDemoMode && isEcuAwake
+    }
 
     fun checkDisconnectedTimeout(nowMs: Long = System.currentTimeMillis()): Boolean {
-        if (!_state.value.isConnected &&
-            !isAaProjectionActive &&
-            obdDisconnectedSinceMs > 0L &&
-            (nowMs - obdDisconnectedSinceMs) > OBD_DISCONNECT_TIMEOUT_MS
-        ) {
-            finalizeAndArchiveTrip(postSummaryNotification = true, reason = "OBD_DISCONNECT_TIMEOUT")
+        var finalizedRecord: TripRecord? = null
+        val didTimeout = synchronized(stateLock) {
+            if (!_state.value.isConnected &&
+                !isAaProjectionActive &&
+                obdDisconnectedSinceMs > 0L &&
+                (nowMs - obdDisconnectedSinceMs) > OBD_DISCONNECT_TIMEOUT_MS
+            ) {
+                finalizedRecord = finalizeAndArchiveTripLocked(
+                    postSummaryNotification = true,
+                    reason = "OBD_DISCONNECT_TIMEOUT"
+                )
+                obdDisconnectedSinceMs = 0L
+                true
+            } else {
+                false
+            }
+        }
+        finalizedRecord?.let { onTripFinalized?.invoke(it) }
+        return didTimeout
+    }
+
+    fun onEcuSleepTick(dtSec: Float, nowMs: Long = System.currentTimeMillis()) {
+        val finalizedRecord = synchronized(stateLock) {
+            isEcuAwake = false
+            ecuSleepSec += dtSec
+            val hitHardCap = isTripActive &&
+                lastRunningEngineTimestampMs > 0L &&
+                (nowMs - lastRunningEngineTimestampMs) >= ENGINE_STOPPED_HARD_CAP_MS
+            if ((isTripActive || activeCsvFileName != null) && (ecuSleepSec > ECU_STANDBY_FINALIZE_SEC || hitHardCap)) {
+                val reason = if (hitHardCap) "ENGINE_STOPPED_HARD_CAP" else "ECU_STANDBY"
+                finalizeAndArchiveTripLocked(postSummaryNotification = true, reason = reason)
+            } else {
+                null
+            }
+        }
+        finalizedRecord?.let { onTripFinalized?.invoke(it) }
+    }
+
+    fun onEcuWake(nowMs: Long = System.currentTimeMillis()) {
+        var finalizedRecord: TripRecord? = null
+        val shouldLogWake = synchronized(stateLock) {
+            val hitHardCap = isTripActive &&
+                lastRunningEngineTimestampMs > 0L &&
+                (nowMs - lastRunningEngineTimestampMs) >= ENGINE_STOPPED_HARD_CAP_MS
+            if (hitHardCap) {
+                finalizedRecord = finalizeAndArchiveTripLocked(
+                    postSummaryNotification = true,
+                    reason = "ECU_WAKE_HARD_CAP"
+                )
+                return@synchronized false
+            }
+
+            val wasAsleep = ecuSleepSec > 0f
+            ecuSleepSec = 0f
+            zeroRpmSec = 0f
+            deadBusShutdownSec = 0f
+            isEcuAwake = true
             obdDisconnectedSinceMs = 0L
-            return true
+            tripStartTankAnchorChecked = false
+            stationaryFuelSamples.clear()
+            stationaryMedianPct = null
+            wasAsleep
         }
-        return false
-    }
-
-    fun onEcuSleepTick(dtSec: Float) {
-        isEcuAwake = false
-        ecuSleepSec += dtSec
-        if ((isTripActive || activeCsvFileName != null) && ecuSleepSec > ECU_STANDBY_FINALIZE_SEC) {
-            finalizeAndArchiveTrip(postSummaryNotification = true, reason = "ECU_STANDBY")
-        }
-    }
-
-    fun onEcuWake() {
-        if (ecuSleepSec > 0f) {
+        finalizedRecord?.let { onTripFinalized?.invoke(it) }
+        if (shouldLogWake) {
             csvLogger?.logEvent("ECU_WAKE")
         }
-        ecuSleepSec = 0f
-        zeroRpmSec = 0f
-        deadBusShutdownSec = 0f
-        isEcuAwake = true
-        obdDisconnectedSinceMs = 0L
-        tripStartTankAnchorChecked = false
-        stationaryFuelSamples.clear()
-        stationaryMedianPct = null
     }
 
     fun onDisconnect(nowMs: Long = System.currentTimeMillis()) {
         // Keep active trip & CSV alive across brief BT/AA glitches; finalize only after > 60s timeout
-        isEcuAwake = false
-        if (obdDisconnectedSinceMs == 0L) {
-            obdDisconnectedSinceMs = nowMs
+        synchronized(stateLock) {
+            isEcuAwake = false
+            if (obdDisconnectedSinceMs == 0L) {
+                obdDisconnectedSinceMs = nowMs
+            }
+            _state.value = _state.value.copy(
+                isConnected = false,
+                statusMessage = "Очікування запалювання / адаптера",
+                instantFuelValue = "0.0",
+                instantFuelUnit = "л/г",
+                boostBar = 0f,
+                rpm = 0,
+                speedKmh = 0
+            )
         }
-        _state.value = _state.value.copy(
-            isConnected = false,
-            statusMessage = "Очікування запалювання / адаптера",
-            instantFuelValue = "0.0",
-            instantFuelUnit = "л/г",
-            boostBar = 0f,
-            rpm = 0,
-            speedKmh = 0
-        )
     }
 
     fun onIgnitionOff() {
@@ -239,14 +327,20 @@ class TelemetryEngine(
         ecuSleepSec = 0f
         zeroRpmSec = 0f
         deadBusShutdownSec = 0f
+        lastRunningEngineTimestampMs = 0L
         lastCarLocationSampleMs = 0L
         wasMovingLastTick = false
         tripStartTankAnchorChecked = false
         stationaryFuelSamples.clear()
         stationaryMedianPct = null
+        headlightsSuppressedForTrip = false
+        headlightsAlertShownAtMs = 0L
+        drivingInDarknessSec = 0f
         resetTripScores()
 
         _state.value = _state.value.copy(
+            headlightsAlert = false,
+            headlightsAlertReason = "",
             tripDistanceKm = 0f,
             tripFuelUsedLiters = 0f,
             tripFuelCostUah = 0f,
@@ -271,8 +365,10 @@ class TelemetryEngine(
     }
 
     fun resetTrip() {
-        finalizeAndArchiveTrip(postSummaryNotification = false, reason = "MANUAL_RESET")
-        resetInMemoryTripState("Нова поїздка — оцінка водіння розпочата з 0.")
+        synchronized(stateLock) {
+            finalizeAndArchiveTripLocked(postSummaryNotification = false, reason = "MANUAL_RESET")
+            resetInMemoryTripState("Нова поїздка — оцінка водіння розпочата з 0.")
+        }
     }
 
     /**
@@ -284,11 +380,25 @@ class TelemetryEngine(
         postSummaryNotification: Boolean = true,
         reason: String = "IGNITION_OFF"
     ) {
+        val recordToNotify = synchronized(stateLock) {
+            finalizeAndArchiveTripLocked(postSummaryNotification, reason)
+        }
+        recordToNotify?.let { onTripFinalized?.invoke(it) }
+    }
+
+    private fun finalizeAndArchiveTripLocked(
+        postSummaryNotification: Boolean = true,
+        reason: String = "IGNITION_OFF"
+    ): TripRecord? {
         if (!_state.value.isDemoMode && pendingOdometerDeltaKm >= 0.01f) {
             val remainingDelta = pendingOdometerDeltaKm
             pendingOdometerDeltaKm = 0f
             settingsRepo.incrementOdometerKm(remainingDelta)
             expenseStore?.addDistanceToMountedTire(remainingDelta)
+        }
+        if (!_state.value.isDemoMode && persistedFuelCounterLiters > 0.001f) {
+            settingsRepo.saveRemainingTankLiters(inMemoryRemainingLiters)
+            persistedFuelCounterLiters = 0f
         }
 
         if (!isTripActive && tripDistanceKm < MIN_ARCHIVE_TRIP_DISTANCE_KM) {
@@ -304,7 +414,10 @@ class TelemetryEngine(
                 csvLogger?.discardSession()
                 activeCsvFileName = null
             }
-            return
+            tripStartTankAnchorChecked = false
+            stationaryFuelSamples.clear()
+            stationaryMedianPct = null
+            return null
         }
 
         val isDemo = _state.value.isDemoMode
@@ -315,8 +428,8 @@ class TelemetryEngine(
         val capturedFuel = tripFuelBurnedLiters
         val capturedHybrid = hybridSavedLiters
         val capturedCsv = activeCsvFileName
-        val capturedAvg = if (capturedDist >= 0.1f) {
-            ((capturedFuel / capturedDist) * 100f).coerceIn(3.5f, 25f)
+        val capturedAvg = if (capturedDist >= MIN_AVG_CONSUMPTION_DISTANCE_KM) {
+            ((capturedFuel / capturedDist) * 100f).coerceIn(3.5f, 45f)
         } else {
             _state.value.averageConsumption100Km
         }
@@ -324,6 +437,7 @@ class TelemetryEngine(
         val capturedCare = _state.value.care.totalScore
         val capturedTank = inMemoryRemainingLiters
         val settings = settingsRepo.settings.value
+        var recordToNotify: TripRecord? = null
 
         if (!isDemo && capturedDist >= MIN_ARCHIVE_TRIP_DISTANCE_KM) {
             val record = TripRecord(
@@ -351,7 +465,7 @@ class TelemetryEngine(
             }
 
             if (postSummaryNotification) {
-                onTripFinalized?.invoke(record)
+                recordToNotify = record
             }
         } else {
             if (!isDemo && capturedId > 0L) {
@@ -370,9 +484,10 @@ class TelemetryEngine(
 
         // Immediately reset all in-memory trip metrics to zero for a clean next ignition cycle
         resetInMemoryTripState("Поїздку завершено та збережено. Готово до нової поїздки.")
+        return recordToNotify
     }
 
-    private fun autoSaveActiveTrip(now: Long) {
+    private fun autoSaveActiveTripLocked(now: Long) {
         if (_state.value.isDemoMode) return
         if (!isTripActive || tripDistanceKm < MIN_ARCHIVE_TRIP_DISTANCE_KM) return
         if (now - lastAutoSaveTimeMs < 10_000L) return
@@ -380,8 +495,8 @@ class TelemetryEngine(
         lastAutoSaveTimeMs = now
         val settings = settingsRepo.settings.value
         val startMs = activeTripStartTimeMs
-        val currentAvg = if (tripDistanceKm >= 0.1f) {
-            ((tripFuelBurnedLiters / tripDistanceKm) * 100f).coerceIn(3.5f, 25f)
+        val currentAvg = if (tripDistanceKm >= MIN_AVG_CONSUMPTION_DISTANCE_KM) {
+            ((tripFuelBurnedLiters / tripDistanceKm) * 100f).coerceIn(3.5f, 45f)
         } else {
             0f
         }
@@ -403,30 +518,39 @@ class TelemetryEngine(
 
         scope.launch {
             dbMutex.withLock {
-                // Re-attach activeTripId inside the lock so concurrent saves update the exact same row
-                val recordToSave = if (activeTripId != null && snapshotRecord.id == 0L && activeTripStartTimeMs == startMs) {
-                    snapshotRecord.copy(id = activeTripId!!)
-                } else {
-                    snapshotRecord
+                // Re-attach activeTripId inside stateLock so concurrent saves update the exact same row
+                val recordToSave = synchronized(stateLock) {
+                    if (activeTripId != null && snapshotRecord.id == 0L && activeTripStartTimeMs == startMs) {
+                        snapshotRecord.copy(id = activeTripId!!)
+                    } else {
+                        snapshotRecord
+                    }
                 }
                 val persistedId = tripRepo?.upsertActiveTrip(recordToSave) ?: 0L
-                if (persistedId > 0L && isTripActive && activeTripStartTimeMs == startMs) {
-                    activeTripId = persistedId
+                if (persistedId > 0L) {
+                    synchronized(stateLock) {
+                        if (isTripActive && activeTripStartTimeMs == startMs) {
+                            activeTripId = persistedId
+                        }
+                    }
                 }
             }
         }
     }
 
     fun onRefueledToFull() {
-        if (!_state.value.isDemoMode) {
-            settingsRepo.markRefueledToFull()
+        val full = synchronized(stateLock) {
+            if (!_state.value.isDemoMode) {
+                settingsRepo.markRefueledToFull()
+            }
+            persistedFuelCounterLiters = 0f
+            val cap = settingsRepo.settings.value.tankCapacityLiters
+            inMemoryRemainingLiters = cap
+            _state.value = _state.value.copy(
+                fuelTank = buildFuelTankInfo(cap, effectiveAvgForRange())
+            )
+            cap
         }
-        persistedFuelCounterLiters = 0f
-        val full = settingsRepo.settings.value.tankCapacityLiters
-        inMemoryRemainingLiters = full
-        _state.value = _state.value.copy(
-            fuelTank = buildFuelTankInfo(full, effectiveAvgForRange())
-        )
         csvLogger?.logEvent("REFUEL_FULL:${full}L")
     }
 
@@ -435,108 +559,145 @@ class TelemetryEngine(
      * (applying the >= 93% full-tank ceiling rule).
      */
     fun syncTankToSensor(): Boolean {
-        val sensorPct = stationaryMedianPct ?: lastDisplayedFuelPct ?: return false
-        val cap = settingsRepo.settings.value.tankCapacityLiters
-        val sensorLiters = computeEffectiveSensorLiters(sensorPct, cap)
-        inMemoryRemainingLiters = sensorLiters
-        persistedFuelCounterLiters = 0f
-        if (!_state.value.isDemoMode) {
-            settingsRepo.anchorTankToSensor(sensorLiters)
-            stationaryMedianPct?.let { settingsRepo.saveLastStationaryFuelPct(it) }
-        }
-        _state.value = _state.value.copy(
-            fuelTank = buildFuelTankInfo(sensorLiters, effectiveAvgForRange())
-        )
-        csvLogger?.logEvent("TANK_SYNC_MANUAL:${String.format(Locale.US, "%.1f", sensorLiters)}L")
+        val syncedLiters = synchronized(stateLock) {
+            val sensorPct = stationaryMedianPct ?: lastDisplayedFuelPct ?: return@synchronized null
+            val cap = settingsRepo.settings.value.tankCapacityLiters
+            val sensorLiters = computeEffectiveSensorLiters(sensorPct, cap)
+            inMemoryRemainingLiters = sensorLiters
+            persistedFuelCounterLiters = 0f
+            if (!_state.value.isDemoMode) {
+                settingsRepo.anchorTankToSensor(sensorLiters)
+                stationaryMedianPct?.let { settingsRepo.saveLastStationaryFuelPct(it) }
+            }
+            _state.value = _state.value.copy(
+                fuelTank = buildFuelTankInfo(sensorLiters, effectiveAvgForRange())
+            )
+            sensorLiters
+        } ?: return false
+        csvLogger?.logEvent("TANK_SYNC_MANUAL:${String.format(Locale.US, "%.1f", syncedLiters)}L")
         return true
     }
 
     fun processSnapshot(snap: RawObdSnapshot) {
-        val now = snap.timestampMs
-        val settings = settingsRepo.settings.value
-        val prev = lastSnapshot
-        val dtSec = if (prev != null) {
-            ((snap.timestampMs - prev.timestampMs).coerceIn(50L, 3000L)) / 1000f
-        } else {
-            0.25f
-        }
-        val deltaThrottlePct = if (prev != null) snap.throttlePct - prev.throttlePct else 0f
-        lastSnapshot = snap
-        ecuSleepSec = 0f
-        isEcuAwake = true
-        obdDisconnectedSinceMs = 0L
+        var shouldRequestLocation = false
+        var finalizedRecordToNotify: TripRecord? = null
+        var autoRefuelToNotify: AutoRefuelEvent? = null
+        var headlightsChangeToNotify: Pair<Boolean, String>? = null
 
-        // Preserve last valid coolant temperature when engine shuts down (rpm < 300)
-        if (snap.rpm >= 300 || !hasValidCoolantTemp) {
-            lastValidCoolantTempC = snap.coolantTempC
-            hasValidCoolantTemp = true
-        }
-        val effectiveCoolantC = if (snap.rpm < 300 && hasValidCoolantTemp) {
-            lastValidCoolantTempC
-        } else {
-            snap.coolantTempC
-        }
-
-        // 0. Strict Per-Trip Start Lifecycle (RPM > 400 && speedKmh > 2)
-        if (!isTripActive && snap.rpm > 400 && snap.speedKmh > 2) {
-            isTripActive = true
-            activeTripId = null
-            activeTripStartTimeMs = now
-            tripDistanceKm = 0f
-            tripFuelBurnedLiters = 0f
-            hybridSavedLiters = 0f
-            lastAutoSaveTimeMs = 0L
-            resetTripScores()
-            activeCsvFileName = csvLogger?.startSession()
-            csvLogger?.logEvent("TRIP_START")
-        }
-
-        // True ignition-off dead-bus guard on Suzuki K14D: ECU stops reporting live PIDs
-        // (rpm=0, speed=0, maf<=0.05, throttle<=0.5%, load<=0.5%, map<=26 coerced from NO DATA),
-        // whereas real Start-Stop keeps map=68..78 kPa & throttle>=11%.
-        val isIgnitionOffDeadBus = snap.rpm == 0 &&
-            snap.speedKmh == 0 &&
-            snap.mafGramsPerSec <= 0.05f &&
-            snap.throttlePct <= 0.5f &&
-            snap.engineLoadPct <= 0.5f &&
-            snap.mapKpa <= 26
-
-        if (isIgnitionOffDeadBus) {
-            if (isTripActive && !_state.value.isDemoMode && deadBusShutdownSec == 0f) {
-                lastCarLocationSampleMs = now
-                onCarLocationSampleRequested?.invoke()
+        synchronized(stateLock) {
+            val now = snap.timestampMs
+            val settings = settingsRepo.settings.value
+            val prev = lastSnapshot
+            val dtSec = if (prev != null) {
+                ((snap.timestampMs - prev.timestampMs).coerceIn(50L, 3000L)) / 1000f
+            } else {
+                0.25f
             }
-            deadBusShutdownSec += dtSec
-            if (isTripActive && deadBusShutdownSec > ECU_STANDBY_FINALIZE_SEC) {
-                finalizeAndArchiveTrip(postSummaryNotification = true, reason = "IGNITION_OFF_DEAD_BUS")
-                return
-            }
-        } else {
-            deadBusShutdownSec = 0f
-        }
+            val deltaThrottlePct = if (prev != null) snap.throttlePct - prev.throttlePct else 0f
+            lastSnapshot = snap
+            ecuSleepSec = 0f
+            isEcuAwake = true
+            obdDisconnectedSinceMs = 0L
 
-        // Fallback ignition-off guard when ECU stays alive on ACC: continuous RPM == 0 for > 180s
-        if (snap.rpm == 0) {
-            zeroRpmSec += dtSec
-            if (isTripActive && zeroRpmSec > RPM_ZERO_FINALIZE_SEC) {
-                finalizeAndArchiveTrip(postSummaryNotification = true, reason = "RPM_ZERO_TIMEOUT")
-                return
+            // Preserve last valid coolant temperature when engine shuts down (rpm < 300)
+            if (snap.rpm >= 300 || !hasValidCoolantTemp) {
+                lastValidCoolantTempC = snap.coolantTempC
+                hasValidCoolantTemp = true
             }
-        } else {
-            zeroRpmSec = 0f
-        }
+            val effectiveCoolantC = if (snap.rpm < 300 && hasValidCoolantTemp) {
+                lastValidCoolantTempC
+            } else {
+                snap.coolantTempC
+            }
 
-        // Periodically cache car GPS while driving and immediately upon coming to a stop
-        if (isTripActive && !_state.value.isDemoMode) {
-            val justStopped = wasMovingLastTick && snap.speedKmh <= 3
-            val periodicDue = (now - lastCarLocationSampleMs) >= 25_000L
-            val minGapOk = (now - lastCarLocationSampleMs) >= 8_000L
-            if ((justStopped && minGapOk) || periodicDue) {
-                lastCarLocationSampleMs = now
-                onCarLocationSampleRequested?.invoke()
+            // 0. Strict Per-Trip Start Lifecycle immediately on engine start (RPM > 400), including warm-up idle
+            if (!isTripActive && snap.rpm > 400) {
+                isTripActive = true
+                activeTripId = null
+                activeTripStartTimeMs = now
+                lastRunningEngineTimestampMs = now
+                tripDistanceKm = 0f
+                tripFuelBurnedLiters = 0f
+                hybridSavedLiters = 0f
+                lastAutoSaveTimeMs = 0L
+                tripStartTankAnchorChecked = false
+                stationaryFuelSamples.clear()
+                stationaryMedianPct = null
+                headlightsSuppressedForTrip = false
+                headlightsAlertShownAtMs = 0L
+                drivingInDarknessSec = 0f
+                resetTripScores()
+                activeCsvFileName = csvLogger?.startSession()
+                csvLogger?.logEvent("TRIP_START")
+            } else if (isTripActive && snap.rpm > 400) {
+                lastRunningEngineTimestampMs = now
             }
-        }
-        wasMovingLastTick = snap.speedKmh > 5
+
+            // Hard 180-second ceiling from last running engine (rpm > 400), immune to repeated ECU_WAKE pings
+            if (isTripActive &&
+                snap.rpm <= 400 &&
+                lastRunningEngineTimestampMs > 0L &&
+                (now - lastRunningEngineTimestampMs) >= ENGINE_STOPPED_HARD_CAP_MS
+            ) {
+                finalizedRecordToNotify = finalizeAndArchiveTripLocked(
+                    postSummaryNotification = true,
+                    reason = "ENGINE_STOPPED_HARD_CAP"
+                )
+                return@synchronized
+            }
+
+            // True ignition-off dead-bus guard on Suzuki K14D: ECU stops reporting live PIDs
+            // (rpm=0, speed=0, maf<=0.05, throttle<=0.5%, load<=0.5%, map<=26 coerced from NO DATA),
+            // whereas real Start-Stop keeps map=68..78 kPa & throttle>=11%.
+            val isIgnitionOffDeadBus = snap.rpm == 0 &&
+                snap.speedKmh == 0 &&
+                snap.mafGramsPerSec <= 0.05f &&
+                snap.throttlePct <= 0.5f &&
+                snap.engineLoadPct <= 0.5f &&
+                snap.mapKpa <= 26
+
+            if (isIgnitionOffDeadBus) {
+                if (isTripActive && !_state.value.isDemoMode && deadBusShutdownSec == 0f) {
+                    lastCarLocationSampleMs = now
+                    shouldRequestLocation = true
+                }
+                deadBusShutdownSec += dtSec
+                if (isTripActive && deadBusShutdownSec > ECU_STANDBY_FINALIZE_SEC) {
+                    finalizedRecordToNotify = finalizeAndArchiveTripLocked(
+                        postSummaryNotification = true,
+                        reason = "IGNITION_OFF_DEAD_BUS"
+                    )
+                    return@synchronized
+                }
+            } else {
+                deadBusShutdownSec = 0f
+            }
+
+            // Fallback ignition-off guard when ECU stays alive on ACC: continuous RPM == 0 for > 180s
+            if (snap.rpm == 0) {
+                zeroRpmSec += dtSec
+                if (isTripActive && zeroRpmSec > RPM_ZERO_FINALIZE_SEC) {
+                    finalizedRecordToNotify = finalizeAndArchiveTripLocked(
+                        postSummaryNotification = true,
+                        reason = "RPM_ZERO_TIMEOUT"
+                    )
+                    return@synchronized
+                }
+            } else {
+                zeroRpmSec = 0f
+            }
+
+            // Periodically cache car GPS while driving and immediately upon coming to a stop
+            if (isTripActive && !_state.value.isDemoMode) {
+                val justStopped = wasMovingLastTick && snap.speedKmh <= 3
+                val periodicDue = (now - lastCarLocationSampleMs) >= 25_000L
+                val minGapOk = (now - lastCarLocationSampleMs) >= 8_000L
+                if ((justStopped && minGapOk) || periodicDue) {
+                    lastCarLocationSampleMs = now
+                    shouldRequestLocation = true
+                }
+            }
+            wasMovingLastTick = snap.speedKmh > 5
 
         // 1. Instantaneous Fuel Consumption (MAF / Speed-Density + Lambda)
         val isEngineOff = snap.rpm < 250
@@ -623,7 +784,7 @@ class TelemetryEngine(
         }
 
         // 3. Zero-Touch Fuel Tank Estimator (47 L)
-        // Strict stationary-only anchoring (>= 12 samples at speed == 0) & refuel detection (>= 15 samples & >= +15% over stationary baseline).
+        // Strict stationary-only anchoring (>= 4 fresh 5s samples at speed == 0) & refuel detection (>= 5 fresh 5s samples & >= +15% over stationary baseline).
         if (snap.rawFuelLevelPct != null && snap.rawFuelLevelPct > 0f) {
             lastDisplayedFuelPct = snap.rawFuelLevelPct
         }
@@ -668,13 +829,16 @@ class TelemetryEngine(
                     }
 
                     // 2. Existing calibrated user without stationary baseline yet: initialize baseline quietly
+                    // Never auto-anchor downward on sloped parking; only upward on verified refuels
                     baselinePct <= 0f -> {
                         if (!_state.value.isDemoMode) {
                             settingsRepo.saveLastStationaryFuelPct(statMed)
                         }
                         if (!tripStartTankAnchorChecked && tripDistanceKm < 0.05f) {
                             tripStartTankAnchorChecked = true
-                            if (abs(effectiveSensorLiters - inMemoryRemainingLiters) > 6.5f) {
+                            val isUpwardJump = (effectiveSensorLiters - inMemoryRemainingLiters) >= 7.0f ||
+                                (statMed >= FULL_TANK_SENSOR_CEILING_PCT && effectiveSensorLiters > inMemoryRemainingLiters + 1.0f)
+                            if (isUpwardJump) {
                                 inMemoryRemainingLiters = effectiveSensorLiters
                                 persistedFuelCounterLiters = 0f
                                 if (!_state.value.isDemoMode) {
@@ -685,16 +849,22 @@ class TelemetryEngine(
                         }
                     }
 
-                    // 3. Real refuel detection requires >= 15 stationary samples and >= +15% jump over lastStationaryFuelPct
+                    // 3. Real refuel detection requires >= 5 fresh stationary samples and upward jump over lastStationaryFuelPct
                     stationaryFuelSamples.size >= MIN_STATIONARY_REFUEL_SAMPLES -> {
-                        val recent15 = stationaryFuelSamples.takeLast(MIN_STATIONARY_REFUEL_SAMPLES)
-                        val refuelMedian = computeMedian(recent15)
-                        val spread = (recent15.maxOrNull() ?: refuelMedian) - (recent15.minOrNull() ?: refuelMedian)
+                        val recentSamples = stationaryFuelSamples.takeLast(MIN_STATIONARY_REFUEL_SAMPLES)
+                        val refuelMedian = computeMedian(recentSamples)
+                        val spread = (recentSamples.maxOrNull() ?: refuelMedian) - (recentSamples.minOrNull() ?: refuelMedian)
                         val pctJump = refuelMedian - baselinePct
+                        val refuelNewLiters = computeEffectiveSensorLiters(refuelMedian, settings.tankCapacityLiters)
+                        val prevBaselineLiters = computeEffectiveSensorLiters(baselinePct, settings.tankCapacityLiters)
+                        val litersJumpOverBaseline = refuelNewLiters - prevBaselineLiters
+                        val isFullTankTopUp = refuelMedian >= FULL_TANK_SENSOR_CEILING_PCT &&
+                            refuelNewLiters > inMemoryRemainingLiters + 1.0f &&
+                            pctJump > 0f
 
-                        if (pctJump >= REFUEL_SENSOR_JUMP_PCT && (spread <= 6.0f || stationarySec >= 30.0f)) {
-                            val refuelNewLiters = computeEffectiveSensorLiters(refuelMedian, settings.tankCapacityLiters)
-                            val prevBaselineLiters = computeEffectiveSensorLiters(baselinePct, settings.tankCapacityLiters)
+                        if ((pctJump >= REFUEL_SENSOR_JUMP_PCT || litersJumpOverBaseline >= 7.0f || isFullTankTopUp) &&
+                            (spread <= 6.0f || stationarySec >= 30.0f)
+                        ) {
                             inMemoryRemainingLiters = refuelNewLiters
                             tripStartTankAnchorChecked = true
                             persistedFuelCounterLiters = 0f
@@ -704,7 +874,7 @@ class TelemetryEngine(
                                 settingsRepo.saveLastStationaryFuelPct(refuelMedian)
                             }
                             csvLogger?.logEvent("TANK_REFUEL_DETECTED:${String.format(Locale.US, "%.1f", refuelNewLiters)}L")
-                            emitAutoRefuelIfEligible(
+                            autoRefuelToNotify = recordAutoRefuelIfEligibleLocked(
                                 prevTank = prevBaselineLiters,
                                 newTank = refuelNewLiters,
                                 medPct = refuelMedian,
@@ -714,14 +884,6 @@ class TelemetryEngine(
                         } else {
                             if (!tripStartTankAnchorChecked && tripDistanceKm < 0.05f) {
                                 tripStartTankAnchorChecked = true
-                                if (abs(effectiveSensorLiters - inMemoryRemainingLiters) > 6.5f) {
-                                    inMemoryRemainingLiters = effectiveSensorLiters
-                                    persistedFuelCounterLiters = 0f
-                                    if (!_state.value.isDemoMode) {
-                                        settingsRepo.anchorTankToSensor(inMemoryRemainingLiters)
-                                    }
-                                    csvLogger?.logEvent("TANK_ANCHORED_START:${String.format(Locale.US, "%.1f", inMemoryRemainingLiters)}L")
-                                }
                             }
                             if (!_state.value.isDemoMode && spread <= 6.0f && pctJump < REFUEL_SENSOR_JUMP_PCT) {
                                 val mafPct = (inMemoryRemainingLiters / settings.tankCapacityLiters) * 100f
@@ -742,8 +904,8 @@ class TelemetryEngine(
             persistedFuelCounterLiters = 0f
         }
 
-        val avg100Km = if (tripDistanceKm >= 0.1f) {
-            ((tripFuelBurnedLiters / tripDistanceKm) * 100f).coerceIn(3.5f, 25f)
+        val avg100Km = if (tripDistanceKm >= MIN_AVG_CONSUMPTION_DISTANCE_KM) {
+            ((tripFuelBurnedLiters / tripDistanceKm) * 100f).coerceIn(3.5f, 45f)
         } else {
             0f
         }
@@ -822,17 +984,25 @@ class TelemetryEngine(
         // Freeze all Care scoring calculations whenever engine is off (snap.rpm < 300)
         val isCold = effectiveCoolantC < 65
         if (snap.rpm >= 300) {
+            val isColdGentle = isCold && snap.rpm <= 2200 && boostBar <= 0.20f && snap.throttlePct <= 35f
+            val isColdPushedHard = isCold && (snap.rpm > 2700 || boostBar > 0.40f || snap.throttlePct > 55f)
+            val isColdPushed = isCold && (snap.rpm > 2200 || boostBar > 0.20f || snap.throttlePct > 38f)
+
             val targetWarmup = when {
-                isCold && (snap.rpm > 2700 || boostBar > 0.40f) -> 30f
-                isCold && (snap.rpm > 2300 || boostBar > 0.25f) -> 68f
-                isCold -> 92f
-                else -> 100f
+                isColdPushedHard -> 30f
+                isColdPushed -> 68f
+                isColdGentle || !isCold -> 100f
+                else -> careWarmupScore
             }
-            careWarmupScore = blend(careWarmupScore, targetWarmup, dtSec * 0.25f)
+            // Ratcheting care penalty: fast downward deduction, ~12.5x slower recovery toward 100
+            val warmupRate = if (targetWarmup < careWarmupScore) 0.25f else 0.02f
+            careWarmupScore = blendRate(careWarmupScore, targetWarmup, warmupRate, dtSec)
 
             val isLspiZone = snap.rpm in 1300..1950 && (snap.engineLoadPct > 74f || boostBar > 0.65f)
             val targetLspi = if (isLspiZone) 35f else 99f
-            careLspiScore = blend(careLspiScore, targetLspi, dtSec * 0.35f)
+            // Ratcheting LSPI penalty: fast downward deduction, ~14x slower recovery toward 99
+            val lspiRate = if (targetLspi < careLspiScore) 0.35f else 0.025f
+            careLspiScore = blendRate(careLspiScore, targetLspi, lspiRate, dtSec)
 
             if (boostBar > 0.55f || snap.rpm > 3500) {
                 turboThermalEnergy = (turboThermalEnergy + dtSec * 3.5f).coerceAtMost(100f)
@@ -887,17 +1057,46 @@ class TelemetryEngine(
         fuelHistoryBuffer.addLast(numericConsumptionForGraph)
 
         // 6. Auto-Headlights Safety Alert (opt-in setting only; disabled by default)
-        val showHeadlightsWarning = if (!settings.headlightsReminderEnabled) {
+        val prevHeadlightsAlert = _state.value.headlightsAlert
+        val showHeadlightsWarning: Boolean
+        val headlightsReason: String
+        if (!settings.headlightsReminderEnabled || isCarContextDarkMode || isHeadlightsSuppressedLocked(now)) {
             drivingInDarknessSec = 0f
-            false
+            headlightsAlertShownAtMs = 0L
+            showHeadlightsWarning = false
+            headlightsReason = ""
         } else {
             val isTwilightOrNight = solarDarknessProvider(now)
-            if (isTwilightOrNight && !isCarContextDarkMode && snap.speedKmh > 8) {
+            if (isTwilightOrNight && snap.speedKmh > 8) {
                 drivingInDarknessSec += dtSec
             } else {
                 drivingInDarknessSec = 0f
             }
-            drivingInDarknessSec > 5f && !isCarContextDarkMode
+
+            if (drivingInDarknessSec > 5f) {
+                if (headlightsAlertShownAtMs == 0L) {
+                    headlightsAlertShownAtMs = now
+                }
+                if ((now - headlightsAlertShownAtMs) >= HEADLIGHTS_AUTO_DISMISS_MS) {
+                    // Auto-dismiss after 25s and suppress for the rest of this trip
+                    headlightsSuppressedForTrip = true
+                    headlightsDismissedAtMs = now
+                    headlightsAlertShownAtMs = 0L
+                    drivingInDarknessSec = 0f
+                    showHeadlightsWarning = false
+                    headlightsReason = ""
+                } else {
+                    showHeadlightsWarning = true
+                    headlightsReason = DEFAULT_HEADLIGHTS_REASON
+                }
+            } else {
+                headlightsAlertShownAtMs = 0L
+                showHeadlightsWarning = false
+                headlightsReason = ""
+            }
+        }
+        if (showHeadlightsWarning != prevHeadlightsAlert) {
+            headlightsChangeToNotify = showHeadlightsWarning to headlightsReason
         }
 
         _state.value = _state.value.copy(
@@ -935,58 +1134,73 @@ class TelemetryEngine(
             rpm = snap.rpm,
             speedKmh = snap.speedKmh,
             fuelHistory = fuelHistoryBuffer.toList(),
-            headlightsAlert = showHeadlightsWarning
+            headlightsAlert = showHeadlightsWarning,
+            headlightsAlertReason = headlightsReason
         )
 
-        // Periodic 10-second single-row auto-save after state update (so scores are fresh)
-        autoSaveActiveTrip(now)
+            // Periodic 10-second single-row auto-save after state update (so scores are fresh)
+            autoSaveActiveTripLocked(now)
 
-        // 7. Telemetry CSV Logging Row
-        val hybridSavedMl = (hybridSavedLiters * 1000f).roundToInt()
-        csvLogger?.logRow(
-            isDemo = _state.value.isDemoMode,
-            connState = _state.value.statusMessage,
-            rpm = snap.rpm,
-            speedKmh = snap.speedKmh,
-            accelKmhPerSec = accelKmhPerSec,
-            coolantC = effectiveCoolantC,
-            intakeC = snap.intakeTempC,
-            mafGps = snap.mafGramsPerSec,
-            mapKpa = snap.mapKpa,
-            baroKpa = snap.baroKpa,
-            boostBar = boostBar,
-            throttlePct = snap.throttlePct,
-            engineLoadPct = snap.engineLoadPct,
-            voltage12v = snap.voltage12v,
-            lambda = snap.lambdaRatio,
-            rawFuelPct = snap.rawFuelLevelPct,
-            isFuelCut = isCoastingFuelCut,
-            instantFuelVal = instantValueStr,
-            instantFuelUnit = instantUnitStr,
-            tripDistKm = tripDistanceKm,
-            tripFuelL = tripFuelBurnedLiters,
-            avgL100km = avg100Km,
-            tankRemL = inMemoryRemainingLiters,
-            tankToFullL = tankInfo.litersToFullRounded,
-            hybridMode = hybridMode.name,
-            hybridSavedMl = hybridSavedMl,
-            ecoTotal = totalEco,
-            ecoAccel = ecoAccelScore.roundToInt(),
-            ecoBrake = ecoBrakeScore.roundToInt(),
-            ecoCruise = ecoCruiseScore.roundToInt(),
-            careTotal = totalCare,
-            careWarmup = careWarmupScore.roundToInt(),
-            careLspi = careLspiScore.roundToInt(),
-            careThermal = thermalScore,
-            turboCooldownSec = cooldownSec,
-            dtcCodes = _state.value.dtcCodes,
-            eventNote = ""
-        )
+            // 7. Telemetry CSV Logging Row
+            val hybridSavedMl = (hybridSavedLiters * 1000f).roundToInt()
+            csvLogger?.logRow(
+                isDemo = _state.value.isDemoMode,
+                connState = _state.value.statusMessage,
+                rpm = snap.rpm,
+                speedKmh = snap.speedKmh,
+                accelKmhPerSec = accelKmhPerSec,
+                coolantC = effectiveCoolantC,
+                intakeC = snap.intakeTempC,
+                mafGps = snap.mafGramsPerSec,
+                mapKpa = snap.mapKpa,
+                baroKpa = snap.baroKpa,
+                boostBar = boostBar,
+                throttlePct = snap.throttlePct,
+                engineLoadPct = snap.engineLoadPct,
+                voltage12v = snap.voltage12v,
+                lambda = snap.lambdaRatio,
+                rawFuelPct = snap.rawFuelLevelPct,
+                isFuelCut = isCoastingFuelCut,
+                instantFuelVal = instantValueStr,
+                instantFuelUnit = instantUnitStr,
+                tripDistKm = tripDistanceKm,
+                tripFuelL = tripFuelBurnedLiters,
+                avgL100km = avg100Km,
+                tankRemL = inMemoryRemainingLiters,
+                tankToFullL = tankInfo.litersToFullRounded,
+                hybridMode = hybridMode.name,
+                hybridSavedMl = hybridSavedMl,
+                ecoTotal = totalEco,
+                ecoAccel = ecoAccelScore.roundToInt(),
+                ecoBrake = ecoBrakeScore.roundToInt(),
+                ecoCruise = ecoCruiseScore.roundToInt(),
+                careTotal = totalCare,
+                careWarmup = careWarmupScore.roundToInt(),
+                careLspi = careLspiScore.roundToInt(),
+                careThermal = thermalScore,
+                turboCooldownSec = cooldownSec,
+                dtcCodes = _state.value.dtcCodes,
+                eventNote = ""
+            )
+        }
+
+        if (shouldRequestLocation) {
+            onCarLocationSampleRequested?.invoke()
+        }
+        headlightsChangeToNotify?.let { (active, reason) ->
+            onHeadlightsAlertChanged?.invoke(active, reason)
+        }
+        autoRefuelToNotify?.let { onAutoRefuelDetected?.invoke(it) }
+        finalizedRecordToNotify?.let { onTripFinalized?.invoke(it) }
     }
 
     private fun effectiveAvgForRange(): Float {
         val avg = _state.value.averageConsumption100Km
-        return if (tripDistanceKm >= 0.1f && avg > 1f) avg else 7.0f
+        return if (tripDistanceKm >= MIN_AVG_CONSUMPTION_DISTANCE_KM && avg > 1f) {
+            avg.coerceIn(4.0f, 18.0f)
+        } else {
+            7.0f
+        }
     }
 
     private fun buildFuelTankInfo(remainingLiters: Float, avg100Km: Float): FuelTankInfo {
@@ -1016,18 +1230,18 @@ class TelemetryEngine(
         )
     }
 
-    private fun emitAutoRefuelIfEligible(
+    private fun recordAutoRefuelIfEligibleLocked(
         prevTank: Float,
         newTank: Float,
         medPct: Float,
         source: String,
         now: Long
-    ) {
-        if (_state.value.isDemoMode) return
+    ): AutoRefuelEvent? {
+        if (_state.value.isDemoMode) return null
         val added = ((newTank - prevTank) * 10f).roundToInt() / 10f
-        if (added < 5.0f) return
+        if (added < 5.0f) return null
         if (lastAutoRefuelEmitMs != Long.MIN_VALUE && abs(now - lastAutoRefuelEmitMs) < 600_000L) {
-            return
+            return null
         }
 
         val settings = settingsRepo.settings.value
@@ -1042,10 +1256,12 @@ class TelemetryEngine(
             source = source
         )
         val saved = expenseStore?.recordAutoRefuel(event)
-        if (expenseStore == null || saved != null) {
+        return if (expenseStore == null || saved != null) {
             lastAutoRefuelEmitMs = now
             csvLogger?.logEvent("AUTO_REFUEL_EXPENSE:+${String.format(Locale.US, "%.1f", added)}L")
-            onAutoRefuelDetected?.invoke(event)
+            event
+        } else {
+            null
         }
     }
 
@@ -1060,8 +1276,8 @@ class TelemetryEngine(
         }
     }
 
-    private fun blend(current: Float, target: Float, alpha: Float): Float {
-        val a = alpha.coerceIn(0.01f, 0.5f)
+    private fun blendRate(current: Float, target: Float, ratePerSec: Float, dtSec: Float): Float {
+        val a = (dtSec * ratePerSec).coerceIn(0.0005f, 0.5f)
         return current + (target - current) * a
     }
 }

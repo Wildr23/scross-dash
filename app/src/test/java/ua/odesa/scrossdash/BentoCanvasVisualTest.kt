@@ -110,6 +110,134 @@ class BentoCanvasVisualTest {
         renderAndVerify(outDir, "aa_day_split_460x480.png", 460, 480, warmState, isDark = false, phase = 0.25f, extras = extras)
     }
 
+    @Test
+    fun testTwoTapTripResetConfirmationWindow() {
+        val renderer = BentoCanvasRenderer()
+        val bmp = Bitmap.createBitmap(800, 480, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val state = DashboardState(isConnected = true, tripDistanceKm = 5.0f)
+
+        // Initial draw populates card hitboxes
+        renderer.draw(canvas, Rect(0, 0, 800, 480), state, isDarkMode = true)
+
+        // Open TRIP_DETAILS overlay by tapping top-right card
+        renderer.handleTap(
+            x = 650f,
+            y = 140f,
+            onResetTripConfirmed = {},
+            startAnimation = { open -> if (open) renderer.animProgress = 1.0f }
+        )
+        org.junit.Assert.assertEquals(BentoCanvasRenderer.ActiveOverlay.TRIP_DETAILS, renderer.activeOverlay)
+
+        // Draw TRIP_DETAILS overlay so resetTripButtonRect is populated (bottom-left of overlay)
+        renderer.draw(canvas, Rect(0, 0, 800, 480), state, isDarkMode = true)
+
+        var resetCount = 0
+        var redrawRequests = 0
+        val t0 = 1_700_000_000_000L
+
+        // 1st tap on Reset button -> arms 3-second confirmation window, does NOT reset yet
+        renderer.handleTap(
+            x = 120f,
+            y = 435f,
+            onResetTripConfirmed = { resetCount++ },
+            startAnimation = {},
+            nowMs = t0,
+            onRequestRedraw = { redrawRequests++ }
+        )
+        org.junit.Assert.assertEquals("First tap must NOT reset trip immediately", 0, resetCount)
+        org.junit.Assert.assertEquals(1, redrawRequests)
+        assertTrue("Confirmation must be pending at t0 + 1s", renderer.isResetConfirmPending(t0 + 1_000L))
+        org.junit.Assert.assertFalse("Confirmation must expire after 3s", renderer.isResetConfirmPending(t0 + 3_001L))
+
+        // Tap after 3s expiry -> re-arms without resetting
+        renderer.handleTap(
+            x = 120f,
+            y = 435f,
+            onResetTripConfirmed = { resetCount++ },
+            startAnimation = {},
+            nowMs = t0 + 3_500L,
+            onRequestRedraw = { redrawRequests++ }
+        )
+        org.junit.Assert.assertEquals("Expired confirmation tap must re-arm, not reset", 0, resetCount)
+
+        // 2nd tap within 3s window -> confirms reset and closes overlay
+        var closedOverlay = false
+        renderer.handleTap(
+            x = 120f,
+            y = 435f,
+            onResetTripConfirmed = { resetCount++ },
+            startAnimation = { open -> if (!open) closedOverlay = true },
+            nowMs = t0 + 5_000L
+        )
+        org.junit.Assert.assertEquals("Second tap within 3s must confirm trip reset", 1, resetCount)
+        assertTrue("Confirming reset must close overlay", closedOverlay)
+        bmp.recycle()
+    }
+
+    @Test
+    fun testHeadlightsOverlayHitTestDismissalAnd25sAutoDismiss() {
+        val renderer = BentoCanvasRenderer()
+        val bmp = Bitmap.createBitmap(800, 480, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val alertState = DashboardState(
+            isConnected = true,
+            speedKmh = 52,
+            rpm = 1800,
+            headlightsAlert = true,
+            headlightsAlertReason = "Сутінки • Слабке освітлення"
+        )
+
+        val t0 = 1_700_000_000_000L
+        renderer.draw(canvas, Rect(0, 0, 800, 480), alertState, isDarkMode = true, nowMs = t0)
+        assertTrue("Headlights overlay must be visible when headlightsAlert is true", renderer.isHeadlightsOverlayVisible)
+        assertTrue("Dismiss button hitbox must be non-empty", !renderer.headlightDismissButtonRect.isEmpty)
+        assertTrue(
+            "Dismiss button must span bottom ~30% of screen",
+            renderer.headlightDismissButtonRect.height() >= 100f &&
+                renderer.headlightDismissButtonRect.centerY() > 320f
+        )
+
+        // Tap outside button must NOT dismiss or open underlying cards
+        var dismissedCount = 0
+        renderer.handleTap(
+            x = 100f,
+            y = 100f,
+            onResetTripConfirmed = {},
+            startAnimation = {},
+            nowMs = t0 + 1_000L,
+            onDismissHeadlightsAlert = { dismissedCount++ }
+        )
+        org.junit.Assert.assertEquals("Tap outside button must not dismiss", 0, dismissedCount)
+        assertTrue("Overlay must remain visible after non-button tap", renderer.isHeadlightsOverlayVisible)
+        org.junit.Assert.assertEquals(BentoCanvasRenderer.ActiveOverlay.NONE, renderer.activeOverlay)
+
+        // Tap center of huge bottom dismiss button -> immediately dismisses
+        val btnCx = renderer.headlightDismissButtonRect.centerX()
+        val btnCy = renderer.headlightDismissButtonRect.centerY()
+        renderer.handleTap(
+            x = btnCx,
+            y = btnCy,
+            onResetTripConfirmed = {},
+            startAnimation = {},
+            nowMs = t0 + 2_000L,
+            onDismissHeadlightsAlert = { dismissedCount++ }
+        )
+        org.junit.Assert.assertEquals("Tapping dismiss button must invoke callback", 1, dismissedCount)
+        org.junit.Assert.assertFalse("Overlay must clear immediately on button tap", renderer.isHeadlightsOverlayVisible)
+
+        // Fresh renderer: verify 25s timeout auto-dismisses without tap
+        val timeoutRenderer = BentoCanvasRenderer()
+        timeoutRenderer.draw(canvas, Rect(0, 0, 800, 480), alertState, isDarkMode = true, nowMs = t0)
+        assertTrue(timeoutRenderer.isHeadlightsOverlayVisible)
+        timeoutRenderer.draw(canvas, Rect(0, 0, 800, 480), alertState, isDarkMode = true, nowMs = t0 + 24_999L)
+        assertTrue("Overlay must still be visible just before 25s", timeoutRenderer.isHeadlightsOverlayVisible)
+        timeoutRenderer.draw(canvas, Rect(0, 0, 800, 480), alertState, isDarkMode = true, nowMs = t0 + 25_000L)
+        org.junit.Assert.assertFalse("Overlay must auto-dismiss at 25s", timeoutRenderer.isHeadlightsOverlayVisible)
+
+        bmp.recycle()
+    }
+
     private fun renderAndVerify(
         outDir: File,
         fileName: String,

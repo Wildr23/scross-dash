@@ -78,7 +78,9 @@ fun SettingsDialog(
     onSupabaseAutoBackupChanged: (Boolean) -> Unit = {},
     onSupabaseEndpointChanged: (String, String) -> Unit = { _, _ -> },
     onSupabaseBackupNow: ((String) -> Unit) -> Unit = {},
-    onSupabaseRestoreNow: ((String) -> Unit) -> Unit = {}
+    onSupabaseRestoreNow: ((String) -> Unit) -> Unit = {},
+    onAutoUnpairCarBtChanged: (Boolean) -> Unit = {},
+    onTestUnpairSuzukiCar: () -> Unit = {}
 ) {
     val ext = LocalSCrossColors.current
     val cardBorder = BorderStroke(1.dp, ext.cardBorder)
@@ -298,6 +300,59 @@ fun SettingsDialog(
                                             )
                                         }
                                     }
+                                }
+                            }
+
+                            HorizontalDivider(color = ext.divider, thickness = 1.dp)
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 12.dp)
+                                ) {
+                                    Text(
+                                        text = "Авто-відв'язка Suzuki CAR (фікс AAWireless)",
+                                        color = ext.textPrimary,
+                                        fontWeight = FontWeight.SemiBold,
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                    Text(
+                                        text = "Видаляє пару з магнітолою після виходу з авто, щоб AAWireless підключався першим",
+                                        color = ext.textMuted,
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                                Switch(
+                                    checked = settings.autoUnpairCarBtOnDisconnect,
+                                    onCheckedChange = onAutoUnpairCarBtChanged
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = settings.lastAutoUnpairStatus.ifBlank { "Статус: ще не виконувалось" },
+                                    color = ext.textMuted,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 8.dp)
+                                )
+                                OutlinedButton(
+                                    onClick = onTestUnpairSuzukiCar,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = cardBorder,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Text("Тест відв'язки", style = MaterialTheme.typography.labelMedium)
                                 }
                             }
                         }

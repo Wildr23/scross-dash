@@ -876,9 +876,9 @@ class VerificationTest {
         settings.anchorTankToSensor(23.5f)
         engine.resetTrip()
 
-        // Only 14 stationary samples must NOT emit auto-refuel yet (requires >= 15)
-        for (i in 0 until 14) {
-            ts += 1000L
+        // Only (MIN_STATIONARY_REFUEL_SAMPLES - 1) fresh stationary samples must NOT emit auto-refuel yet
+        for (i in 0 until TelemetryEngine.MIN_STATIONARY_REFUEL_SAMPLES - 1) {
+            ts += 5000L
             engine.processSnapshot(
                 RawObdSnapshot(
                     rpm = 750,
@@ -890,11 +890,11 @@ class VerificationTest {
                 )
             )
         }
-        assertNull("Must wait for >= 15 stationary samples", expenseStore.pendingRefuel.value)
+        assertNull("Must wait for >= ${TelemetryEngine.MIN_STATIONARY_REFUEL_SAMPLES} fresh stationary samples", expenseStore.pendingRefuel.value)
         assertEquals(0, emittedEvents.size)
 
-        // 15th stationary sample emits PENDING refuel — expenses table must remain untouched until user confirms!
-        ts += 1000L
+        // MIN_STATIONARY_REFUEL_SAMPLES-th fresh stationary sample emits PENDING refuel — expenses table must remain untouched until user confirms!
+        ts += 5000L
         engine.processSnapshot(
             RawObdSnapshot(
                 rpm = 750,
@@ -905,7 +905,7 @@ class VerificationTest {
                 timestampMs = ts
             )
         )
-        assertNotNull("15th stationary sample with >= +15% jump creates pending refuel", expenseStore.pendingRefuel.value)
+        assertNotNull("Fresh stationary sample threshold with >= +15% jump creates pending refuel", expenseStore.pendingRefuel.value)
         assertEquals(1, emittedEvents.size)
         assertTrue(emittedEvents[0].isFullTank)
         assertTrue(emittedEvents[0].addedLiters > 20f)
@@ -1891,5 +1891,720 @@ class VerificationTest {
             "Unconfirmed signup without access_token must return null session",
             ua.odesa.scrossdash.data.network.SupabaseSyncClient.parseSessionJson(unconfirmedSignupJson)
         )
+    }
+
+    // ──────── Consolidated Update Verification Tests ────────
+
+    @Test
+    fun testWarmUpIdleStartsTripAccumulatesFuelAndCarriesIntoAvg() {
+        val settings = FakeSettingsStore(initialTankLiters = 38.0f, initialCalibrated = true)
+        val tripStore = FakeTripStore()
+        val csvSink = FakeCsvSink()
+        val engine = TelemetryEngine(
+            settingsRepo = settings,
+            tripRepo = tripStore,
+            csvLogger = csvSink,
+            solarDarknessProvider = { false },
+            persistenceDispatcher = Dispatchers.Unconfined
+        )
+        engine.updateConnectionStatus(connected = true, demo = false, message = "Connected")
+
+        var ts = 1_700_000_000_000L
+        // 1. 120s stationary warm-up at 1200 RPM, MAF = 4.5 g/s
+        for (i in 0 until 120) {
+            ts += 1000L
+            engine.processSnapshot(
+                RawObdSnapshot(
+                    rpm = 1200,
+                    speedKmh = 0,
+                    coolantTempC = 32,
+                    mafGramsPerSec = 4.5f,
+                    mapKpa = 45,
+                    baroKpa = 101,
+                    throttlePct = 14f,
+                    voltage12v = 14.2f,
+                    timestampMs = ts
+                )
+            )
+        }
+
+        assertTrue("Engine running at idle (rpm > 400) must start trip immediately", engine.isTripActiveNow())
+        assertTrue("TRIP_START must be logged at warm-up idle", csvSink.events.contains("TRIP_START"))
+        val warmUpFuel = engine.state.value.tripFuelUsedLiters
+        assertTrue("Warm-up fuel must accumulate (> 0.04 L), got $warmUpFuel", warmUpFuel > 0.04f)
+        assertTrue(
+            "Tank remaining must decrement by warm-up fuel",
+            engine.state.value.fuelTank.remainingLiters < 38.0f - 0.04f
+        )
+        assertEquals(
+            "Avg L/100km must stay guarded at 0f while distance < 0.15 km",
+            0f,
+            engine.state.value.averageConsumption100Km,
+            0.001f
+        )
+
+        // 2. Drive 0.5 km (36s @ 50 km/h) -> warm-up fuel carries into avg_l_100km
+        for (i in 0 until 36) {
+            ts += 1000L
+            engine.processSnapshot(
+                RawObdSnapshot(
+                    rpm = 1800,
+                    speedKmh = 50,
+                    coolantTempC = 55,
+                    mafGramsPerSec = 7.5f,
+                    mapKpa = 104,
+                    baroKpa = 101,
+                    throttlePct = 22f,
+                    voltage12v = 14.2f,
+                    timestampMs = ts
+                )
+            )
+        }
+        assertTrue("Distance must be >= 0.45 km", engine.state.value.tripDistanceKm >= 0.45f)
+        assertTrue(
+            "Avg L/100km must include warm-up fuel (> 10.0), got ${engine.state.value.averageConsumption100Km}",
+            engine.state.value.averageConsumption100Km > 10.0f
+        )
+
+        // 3. Stationary-only session (< 0.20 km) finalized via IGNITION_OFF_DEAD_BUS:
+        //    must discard from Trip Archive while persisting decremented calibratedTankLiters
+        val settings2 = FakeSettingsStore(initialTankLiters = 38.0f, initialCalibrated = true)
+        val tripStore2 = FakeTripStore()
+        val csvSink2 = FakeCsvSink()
+        val engine2 = TelemetryEngine(
+            settingsRepo = settings2,
+            tripRepo = tripStore2,
+            csvLogger = csvSink2,
+            solarDarknessProvider = { false },
+            persistenceDispatcher = Dispatchers.Unconfined
+        )
+        engine2.updateConnectionStatus(connected = true, demo = false, message = "Connected")
+        for (i in 0 until 120) {
+            ts += 1000L
+            engine2.processSnapshot(
+                RawObdSnapshot(
+                    rpm = 1200,
+                    speedKmh = 0,
+                    coolantTempC = 30,
+                    mafGramsPerSec = 4.5f,
+                    mapKpa = 45,
+                    baroKpa = 101,
+                    throttlePct = 14f,
+                    voltage12v = 14.2f,
+                    timestampMs = ts
+                )
+            )
+        }
+        for (i in 0 until 15) {
+            ts += 1000L
+            engine2.processSnapshot(
+                RawObdSnapshot(
+                    rpm = 0,
+                    speedKmh = 0,
+                    coolantTempC = 35,
+                    mafGramsPerSec = 0f,
+                    mapKpa = 25,
+                    throttlePct = 0f,
+                    engineLoadPct = 0f,
+                    voltage12v = 12.5f,
+                    timestampMs = ts
+                )
+            )
+        }
+        assertFalse(engine2.isTripActiveNow())
+        assertTrue("Stationary-only warm-up (< 0.20 km) must NOT enter Trip Archive", tripStore2.trips.value.isEmpty())
+        assertTrue("Stub CSV must be discarded", csvSink2.discardCount >= 1)
+        assertTrue(
+            "Decremented calibratedTankLiters must still be persisted (< 37.96 L), was ${settings2.calibratedTankLiters.value}",
+            settings2.calibratedTankLiters.value < 37.96f
+        )
+    }
+
+    @Test
+    fun testColdGentleCrawlingKeepsWarmupCare100AndHighRpmPenalizes() {
+        val settings = FakeSettingsStore(initialTankLiters = 35f, initialCalibrated = true)
+        val engine = TelemetryEngine(
+            settingsRepo = settings,
+            solarDarknessProvider = { false },
+            persistenceDispatcher = Dispatchers.Unconfined
+        )
+        engine.updateConnectionStatus(connected = true, demo = false, message = "Connected")
+
+        var ts = 1_700_000_000_000L
+        // 30s cold idle / gentle low-RPM crawling: coolant 35C, 950 RPM, boost 0.0 bar, throttle 15%
+        for (i in 0 until 30) {
+            ts += 1000L
+            engine.processSnapshot(
+                RawObdSnapshot(
+                    rpm = 950,
+                    speedKmh = 5,
+                    coolantTempC = 35,
+                    mafGramsPerSec = 3.5f,
+                    mapKpa = 101,
+                    baroKpa = 101,
+                    throttlePct = 15f,
+                    voltage12v = 14.2f,
+                    timestampMs = ts
+                )
+            )
+        }
+        assertEquals(
+            "Cold gentle crawling (<= 2200 RPM, <= 0.20 bar, <= 35% throttle) must keep warmupScore at 100",
+            100,
+            engine.state.value.care.warmupScore
+        )
+
+        // Push cold engine at 2600 RPM -> must penalize careWarmupScore
+        for (i in 0 until 10) {
+            ts += 1000L
+            engine.processSnapshot(
+                RawObdSnapshot(
+                    rpm = 2600,
+                    speedKmh = 35,
+                    coolantTempC = 35,
+                    mafGramsPerSec = 14f,
+                    mapKpa = 115,
+                    baroKpa = 101,
+                    throttlePct = 30f,
+                    voltage12v = 14.2f,
+                    timestampMs = ts
+                )
+            )
+        }
+        assertTrue(
+            "High RPM (2600) on cold engine (< 65C) must penalize warmupScore (< 95), got ${engine.state.value.care.warmupScore}",
+            engine.state.value.care.warmupScore < 95
+        )
+    }
+
+    @Test
+    fun testSlopeParkingLowPid2FDoesNotOverwriteCalibratedTankDownward() {
+        // Case A: Existing stationary baseline (81.7% ~ 38.4 L) and low sloped PID 0x2F (61.2% ~ 28.76 L)
+        val settingsWithBaseline = FakeSettingsStore(
+            initialTankLiters = 38.4f,
+            initialCalibrated = true,
+            initialStationaryFuelPct = 81.7f
+        )
+        val engineA = TelemetryEngine(
+            settingsRepo = settingsWithBaseline,
+            solarDarknessProvider = { false },
+            persistenceDispatcher = Dispatchers.Unconfined
+        )
+        engineA.updateConnectionStatus(connected = true, demo = false, message = "Connected")
+
+        var ts = 1_700_000_000_000L
+        for (i in 0 until 18) {
+            ts += 1000L
+            engineA.processSnapshot(
+                RawObdSnapshot(
+                    rpm = 800,
+                    speedKmh = 0,
+                    coolantTempC = 45,
+                    mafGramsPerSec = 0f,
+                    rawFuelLevelPct = 61.2f,
+                    timestampMs = ts
+                )
+            )
+        }
+        assertEquals("Slope parking must NOT trigger downward re-anchor (with baseline)", 0, settingsWithBaseline.anchorCallCount)
+        assertEquals(38.4f, settingsWithBaseline.calibratedTankLiters.value, 0.05f)
+        assertEquals(38.4f, engineA.state.value.fuelTank.remainingLiters, 0.05f)
+
+        // Case B: Calibrated tank with empty stationary baseline (0f) and low sloped PID 0x2F (61.2%)
+        val settingsNoBaseline = FakeSettingsStore(
+            initialTankLiters = 38.4f,
+            initialCalibrated = true,
+            initialStationaryFuelPct = 0f
+        )
+        val engineB = TelemetryEngine(
+            settingsRepo = settingsNoBaseline,
+            solarDarknessProvider = { false },
+            persistenceDispatcher = Dispatchers.Unconfined
+        )
+        engineB.updateConnectionStatus(connected = true, demo = false, message = "Connected")
+
+        for (i in 0 until 18) {
+            ts += 1000L
+            engineB.processSnapshot(
+                RawObdSnapshot(
+                    rpm = 800,
+                    speedKmh = 0,
+                    coolantTempC = 45,
+                    mafGramsPerSec = 0f,
+                    rawFuelLevelPct = 61.2f,
+                    timestampMs = ts
+                )
+            )
+        }
+        assertEquals("Slope parking must NOT trigger downward re-anchor (empty baseline)", 0, settingsNoBaseline.anchorCallCount)
+        assertEquals(38.4f, settingsNoBaseline.calibratedTankLiters.value, 0.05f)
+        assertEquals(38.4f, engineB.state.value.fuelTank.remainingLiters, 0.05f)
+    }
+
+    @Test
+    fun testAutoUnpairCooldownPreventsDuplicatesWithin30s() {
+        ua.odesa.scrossdash.receiver.CarBluetoothReceiver.resetUnpairCooldownForTest()
+        val t0 = 1_700_000_000_000L
+
+        assertTrue("First unpair attempt must acquire slot", ua.odesa.scrossdash.receiver.CarBluetoothReceiver.tryAcquireUnpairSlot(t0))
+        assertFalse("Attempt at +1s must be blocked by 30s cooldown", ua.odesa.scrossdash.receiver.CarBluetoothReceiver.tryAcquireUnpairSlot(t0 + 1_000L))
+        assertFalse("Attempt at +29.999s must be blocked by 30s cooldown", ua.odesa.scrossdash.receiver.CarBluetoothReceiver.tryAcquireUnpairSlot(t0 + 29_999L))
+        assertTrue("Attempt at +30s must be allowed again", ua.odesa.scrossdash.receiver.CarBluetoothReceiver.tryAcquireUnpairSlot(t0 + 30_000L))
+
+        assertTrue(ua.odesa.scrossdash.receiver.CarBluetoothReceiver.isSuzukiHeadUnit("Suzuki CAR", "00:11:22:33:44:55"))
+        assertTrue(ua.odesa.scrossdash.receiver.CarBluetoothReceiver.isSuzukiHeadUnit("Other", "f8:96:fe:49:7c:42"))
+        assertFalse(ua.odesa.scrossdash.receiver.CarBluetoothReceiver.isSuzukiHeadUnit("AAWireless-1234", "AA:BB:CC:DD:EE:FF"))
+
+        ua.odesa.scrossdash.receiver.CarBluetoothReceiver.resetUnpairCooldownForTest()
+    }
+
+    // ──────── Stabilization Sprint Unit Tests ────────
+
+    @Test
+    fun testFreshOnlyPid2FBufferingIgnoresNullFastTicks() {
+        val settings = FakeSettingsStore(initialTankLiters = 32.0f, initialCalibrated = false)
+        val expenseStore = FakeExpenseStore()
+        val emittedRefuels = mutableListOf<AutoRefuelEvent>()
+        val engine = TelemetryEngine(
+            settingsRepo = settings,
+            expenseStore = expenseStore,
+            onAutoRefuelDetected = { emittedRefuels.add(it) },
+            solarDarknessProvider = { false },
+            persistenceDispatcher = Dispatchers.Unconfined
+        )
+        engine.updateConnectionStatus(connected = true, demo = false, message = "Connected")
+
+        var ts = 1_700_000_000_000L
+
+        // Feed 3 fresh PID 0x2F readings interleaved with 20 fast null ticks (below MIN_STATIONARY_ANCHOR_SAMPLES = 4)
+        for (freshIdx in 0 until TelemetryEngine.MIN_STATIONARY_ANCHOR_SAMPLES - 1) {
+            ts += 250L
+            engine.processSnapshot(
+                RawObdSnapshot(rpm = 750, speedKmh = 0, coolantTempC = 80, rawFuelLevelPct = 50.0f, timestampMs = ts)
+            )
+            repeat(7) {
+                ts += 250L
+                engine.processSnapshot(
+                    RawObdSnapshot(rpm = 750, speedKmh = 0, coolantTempC = 80, rawFuelLevelPct = null, timestampMs = ts)
+                )
+            }
+        }
+        assertFalse("Null fast ticks must NOT inflate stationary fuel buffer", settings.isTankCalibrated.value)
+        assertEquals(0, settings.anchorCallCount)
+
+        // 4th fresh PID 0x2F reading triggers initial anchoring cleanly
+        ts += 250L
+        engine.processSnapshot(
+            RawObdSnapshot(rpm = 750, speedKmh = 0, coolantTempC = 80, rawFuelLevelPct = 50.0f, timestampMs = ts)
+        )
+        assertTrue("4th fresh 5s PID 0x2F reading must anchor tank", settings.isTankCalibrated.value)
+        assertEquals(23.5f, engine.state.value.fuelTank.remainingLiters, 0.1f)
+        assertEquals(1, settings.anchorCallCount)
+
+        // Reset stationary buffer via brief motion, then refuel to 94.9%:
+        // 4 fresh readings + 24 null fast ticks must NOT trigger refuel (requires MIN_STATIONARY_REFUEL_SAMPLES = 5)
+        ts += 1000L
+        engine.processSnapshot(
+            RawObdSnapshot(rpm = 1600, speedKmh = 15, coolantTempC = 82, rawFuelLevelPct = null, timestampMs = ts)
+        )
+        for (freshIdx in 0 until TelemetryEngine.MIN_STATIONARY_REFUEL_SAMPLES - 1) {
+            ts += 250L
+            engine.processSnapshot(
+                RawObdSnapshot(rpm = 750, speedKmh = 0, coolantTempC = 82, rawFuelLevelPct = 94.9f, timestampMs = ts)
+            )
+            repeat(6) {
+                ts += 250L
+                engine.processSnapshot(
+                    RawObdSnapshot(rpm = 750, speedKmh = 0, coolantTempC = 82, rawFuelLevelPct = null, timestampMs = ts)
+                )
+            }
+        }
+        assertTrue("Refuel must NOT trigger before 5 fresh readings even with many null fast ticks", emittedRefuels.isEmpty())
+
+        // 5th fresh reading completes median window and detects refuel
+        ts += 250L
+        engine.processSnapshot(
+            RawObdSnapshot(rpm = 750, speedKmh = 0, coolantTempC = 82, rawFuelLevelPct = 94.9f, timestampMs = ts)
+        )
+        assertEquals(1, emittedRefuels.size)
+        assertEquals(47.0f, engine.state.value.fuelTank.remainingLiters, 0.05f)
+    }
+
+    @Test
+    fun testEcoBarNormalizationDynamicTankLabelAndFlowAnimationGuard() {
+        // Eco sub-scores are on a 0..100 scale (never divide by 30/40/30)
+        assertEquals(0.0f, BentoCanvasRenderer.normalizeEcoSubScoreFraction(0), 0.0001f)
+        assertEquals(0.30f, BentoCanvasRenderer.normalizeEcoSubScoreFraction(30), 0.0001f)
+        assertEquals(0.40f, BentoCanvasRenderer.normalizeEcoSubScoreFraction(40), 0.0001f)
+        assertEquals(0.75f, BentoCanvasRenderer.normalizeEcoSubScoreFraction(75), 0.0001f)
+        assertEquals(1.0f, BentoCanvasRenderer.normalizeEcoSubScoreFraction(100), 0.0001f)
+        assertEquals(1.0f, BentoCanvasRenderer.normalizeEcoSubScoreFraction(120), 0.0001f)
+
+        // Dynamic tank capacity formatting
+        assertEquals("47 Л", BentoCanvasRenderer.formatTankCapacityLabel(47.0f))
+        assertEquals("52.5 Л", BentoCanvasRenderer.formatTankCapacityLabel(52.5f))
+
+        // AA 25fps animation loop guard pauses when disconnected, STANDBY, or parked
+        assertFalse(
+            ua.odesa.scrossdash.auto.SCrossDashboardScreen.shouldRunFlowAnimation(
+                DashboardState(isConnected = false, speedKmh = 50)
+            )
+        )
+        assertFalse(
+            ua.odesa.scrossdash.auto.SCrossDashboardScreen.shouldRunFlowAnimation(
+                DashboardState(isConnected = true, speedKmh = 0, statusMessage = "Підключено")
+            )
+        )
+        assertFalse(
+            ua.odesa.scrossdash.auto.SCrossDashboardScreen.shouldRunFlowAnimation(
+                DashboardState(isConnected = true, speedKmh = 20, statusMessage = "Запалювання вимкнено (STANDBY)")
+            )
+        )
+        assertTrue(
+            ua.odesa.scrossdash.auto.SCrossDashboardScreen.shouldRunFlowAnimation(
+                DashboardState(isConnected = true, speedKmh = 45, statusMessage = "Підключено до Suzuki S-Cross (CAN 500k)")
+            )
+        )
+
+        // Fast PID NO DATA / timeout parser guards return null instead of 0
+        assertNull(ua.odesa.scrossdash.obd.Elm327BluetoothManager.parseSingleByteOrNull("NO DATA", "0D"))
+        assertNull(ua.odesa.scrossdash.obd.Elm327BluetoothManager.parseSingleByteOrNull("", "0B"))
+        assertNull(ua.odesa.scrossdash.obd.Elm327BluetoothManager.parseMafOrNull("NO DATA"))
+        assertNull(ua.odesa.scrossdash.obd.Elm327BluetoothManager.parseRpmOrNull("STOPPED"))
+        assertEquals(1726, ua.odesa.scrossdash.obd.Elm327BluetoothManager.parseRpmOrNull("410C1AF8"))
+        assertEquals(50, ua.odesa.scrossdash.obd.Elm327BluetoothManager.parseSingleByteOrNull("410D32", "0D"))
+    }
+
+    @Test
+    fun testCarePenaltyRatchetingPersistsAcross20Seconds() {
+        val settings = FakeSettingsStore(initialTankLiters = 35f, initialCalibrated = true)
+        val engine = TelemetryEngine(
+            settingsRepo = settings,
+            solarDarknessProvider = { false },
+            persistenceDispatcher = Dispatchers.Unconfined
+        )
+        engine.updateConnectionStatus(connected = true, demo = false, message = "Connected")
+
+        var ts = 1_700_000_000_000L
+
+        // 1. Cold-engine hard revving (3000 RPM @ 35°C) for 8s -> sharp warmup penalty
+        for (i in 0 until 8) {
+            ts += 1000L
+            engine.processSnapshot(
+                RawObdSnapshot(
+                    rpm = 3000,
+                    speedKmh = 40,
+                    coolantTempC = 35,
+                    mafGramsPerSec = 18f,
+                    mapKpa = 155,
+                    baroKpa = 101,
+                    throttlePct = 60f,
+                    engineLoadPct = 70f,
+                    voltage12v = 14.2f,
+                    timestampMs = ts
+                )
+            )
+        }
+        val warmupAfterAbuse = engine.state.value.care.warmupScore
+        assertTrue("Expected sharp cold-rev penalty (< 60), got $warmupAfterAbuse", warmupAfterAbuse < 60)
+
+        // Drive gently for 20s at 250ms ticks (80 ticks) -> ratcheting recovery must NOT erase penalty!
+        for (i in 0 until 80) {
+            ts += 250L
+            engine.processSnapshot(
+                RawObdSnapshot(
+                    rpm = 1600,
+                    speedKmh = 45,
+                    coolantTempC = 75,
+                    mafGramsPerSec = 6.5f,
+                    mapKpa = 102,
+                    baroKpa = 101,
+                    throttlePct = 18f,
+                    engineLoadPct = 30f,
+                    voltage12v = 14.2f,
+                    timestampMs = ts
+                )
+            )
+        }
+        val warmupAfter20s = engine.state.value.care.warmupScore
+        assertTrue(
+            "Cold-engine penalty must persist after 20s gentle driving (< 80), got $warmupAfter20s",
+            warmupAfter20s < 80
+        )
+
+        // 2. Warm LSPI event (1600 RPM, load 85%, boost 0.74 bar) for 6s -> sharp LSPI penalty
+        for (i in 0 until 6) {
+            ts += 1000L
+            engine.processSnapshot(
+                RawObdSnapshot(
+                    rpm = 1600,
+                    speedKmh = 45,
+                    coolantTempC = 86,
+                    mafGramsPerSec = 20f,
+                    mapKpa = 175,
+                    baroKpa = 101,
+                    throttlePct = 65f,
+                    engineLoadPct = 85f,
+                    voltage12v = 14.2f,
+                    timestampMs = ts
+                )
+            )
+        }
+        val lspiAfterEvent = engine.state.value.care.lspiScore
+        assertTrue("Expected sharp LSPI penalty (< 55), got $lspiAfterEvent", lspiAfterEvent < 55)
+
+        // Drive gently for 20s at 250ms ticks -> LSPI penalty must persist!
+        for (i in 0 until 80) {
+            ts += 250L
+            engine.processSnapshot(
+                RawObdSnapshot(
+                    rpm = 1800,
+                    speedKmh = 55,
+                    coolantTempC = 86,
+                    mafGramsPerSec = 7.0f,
+                    mapKpa = 105,
+                    baroKpa = 101,
+                    throttlePct = 20f,
+                    engineLoadPct = 35f,
+                    voltage12v = 14.2f,
+                    timestampMs = ts
+                )
+            )
+        }
+        val lspiAfter20s = engine.state.value.care.lspiScore
+        assertTrue(
+            "LSPI penalty must persist after 20s gentle driving (< 80), got $lspiAfter20s",
+            lspiAfter20s < 80
+        )
+    }
+
+    @Test
+    fun testSingleHaPushGuardPreventsDuplicatePushes() {
+        val pushCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val guard = SingleHaPushGuard { pushCount.incrementAndGet() }
+
+        // Sequential calls (e.g. CACHED_DRIVE -> ACTIVE_FIX -> 1.5s timeout)
+        assertTrue("First push must succeed", guard.tryPush())
+        assertFalse("Second push (ACTIVE_FIX) must be blocked", guard.tryPush())
+        assertFalse("Third push (1.5s timeout) must be blocked", guard.tryPush())
+        assertEquals(1, pushCount.get())
+
+        // Concurrent race across 16 threads
+        val concurrentCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val concurrentGuard = SingleHaPushGuard { concurrentCount.incrementAndGet() }
+        val startLatch = java.util.concurrent.CountDownLatch(1)
+        val doneLatch = java.util.concurrent.CountDownLatch(16)
+        val threads = (0 until 16).map {
+            Thread {
+                startLatch.await()
+                concurrentGuard.tryPush()
+                doneLatch.countDown()
+            }.also { it.start() }
+        }
+        startLatch.countDown()
+        doneLatch.await()
+        threads.forEach { it.join() }
+
+        assertEquals("Concurrent race must still emit strictly 1 HA webhook push", 1, concurrentCount.get())
+    }
+
+    @Test
+    fun testCsvLogEventWithoutActiveTripWritesToSystemEventsLogAndCreatesZeroCsvFiles() {
+        val tempDir = java.nio.file.Files.createTempDirectory("scross_csv_test_").toFile()
+        try {
+            val logger = ua.odesa.scrossdash.data.log.TelemetryCsvLogger(
+                logDir = tempDir,
+                ioDispatcher = Dispatchers.Unconfined
+            )
+
+            // Post-trip / idle system events with NO active trip session
+            logger.logEvent("PARKING_PIN_SAVED:ACTIVE_FIX")
+            logger.logEvent("HA_SYNC_OK")
+            logger.logEvent("SUPABASE_BACKUP_OK:12t/8e")
+            logger.logEvent("FUEL_PRICE_SYNC:OKKO_A95=56.5")
+
+            val csvFilesBeforeTrip = tempDir.listFiles { _, name -> name.endsWith(".csv") } ?: emptyArray()
+            assertEquals("logEvent() without active trip must create ZERO csv files", 0, csvFilesBeforeTrip.size)
+
+            val sysLog = logger.getSystemEventsLogFile()
+            assertTrue("system_events.log must be created for non-trip events", sysLog.exists())
+            val sysText = sysLog.readText()
+            assertTrue(sysText.contains("PARKING_PIN_SAVED:ACTIVE_FIX"))
+            assertTrue(sysText.contains("HA_SYNC_OK"))
+            assertTrue(sysText.contains("SUPABASE_BACKUP_OK:12t/8e"))
+            assertTrue(sysText.contains("FUEL_PRICE_SYNC:OKKO_A95=56.5"))
+
+            // Start a real trip -> creates exactly 1 CSV, then close -> post-trip events go to system_events.log
+            val tripCsv = logger.startSession()
+            assertNotNull(tripCsv)
+            logger.logEvent("TRIP_START")
+            logger.logEvent("TRIP_SAVED:dist=3.20km;reason=ECU_STANDBY")
+            logger.closeSession()
+
+            logger.logEvent("HA_SYNC_OK")
+            logger.logEvent("SUPABASE_BACKUP_OK:13t/8e")
+
+            val csvFilesAfterTrip = tempDir.listFiles { _, name -> name.endsWith(".csv") } ?: emptyArray()
+            assertEquals("Must still have strictly 1 trip CSV file after post-trip callbacks", 1, csvFilesAfterTrip.size)
+            assertEquals(tripCsv, csvFilesAfterTrip.first().name)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testRepeatedEcuWakeWithZeroRpmCannotDelayTripFinalizationPast180sCap() {
+        val settings = FakeSettingsStore(initialTankLiters = 30f, initialCalibrated = true)
+        val tripStore = FakeTripStore()
+        val csvSink = FakeCsvSink()
+        val finalizedNotifications = mutableListOf<TripRecord>()
+
+        val engine = TelemetryEngine(
+            settingsRepo = settings,
+            tripRepo = tripStore,
+            csvLogger = csvSink,
+            onTripFinalized = { finalizedNotifications.add(it) },
+            solarDarknessProvider = { false },
+            persistenceDispatcher = Dispatchers.Unconfined
+        )
+        engine.updateConnectionStatus(connected = true, demo = false, message = "Connected")
+
+        var ts = 1_700_000_000_000L
+        // Drive ~0.6 km so trip is active and archivable
+        for (i in 0 until 40) {
+            ts += 1_000L
+            engine.processSnapshot(
+                RawObdSnapshot(
+                    rpm = 1900,
+                    speedKmh = 54,
+                    coolantTempC = 86,
+                    mafGramsPerSec = 9.0f,
+                    mapKpa = 105,
+                    baroKpa = 101,
+                    throttlePct = 22f,
+                    voltage12v = 14.1f,
+                    timestampMs = ts
+                )
+            )
+        }
+        assertTrue("Trip must be active after driving", engine.isTripActiveNow())
+
+        // Engine stops (parked), CAN bus repeatedly sends sleep ticks + ECU_WAKE pings every 9s with rpm == 0
+        for (cycle in 0 until 25) {
+            // 9s of sleep (below 12s ECU_STANDBY_FINALIZE_SEC)
+            ts += 9_000L
+            engine.onEcuSleepTick(9f, nowMs = ts)
+            if (!engine.isTripActiveNow()) break
+
+            // ECU wakes up with rpm == 0 (e.g. body control module ping)
+            ts += 1_000L
+            engine.onEcuWake(nowMs = ts)
+            if (!engine.isTripActiveNow()) break
+
+            engine.processSnapshot(
+                RawObdSnapshot(
+                    rpm = 0,
+                    speedKmh = 0,
+                    coolantTempC = 86,
+                    mafGramsPerSec = 0f,
+                    mapKpa = 72,
+                    throttlePct = 12f,
+                    voltage12v = 12.5f,
+                    timestampMs = ts
+                )
+            )
+            if (!engine.isTripActiveNow()) break
+        }
+
+        assertFalse("Repeated ECU_WAKE with rpm==0 must finalize trip at or before 180s hard cap", engine.isTripActiveNow())
+        assertEquals("Trip must be finalized exactly once", 1, finalizedNotifications.size)
+        assertEquals("Trip must be saved in TripStore", 1, tripStore.trips.value.size)
+    }
+
+    @Test
+    fun testExpLerpConvergesSmoothlyWithoutNaNOrOvershoot() {
+        var value = 0f
+        val target = 2400f
+        val dt = 1f / 60f
+        val speed = 9f
+
+        var prev = value
+        for (frame in 0 until 120) {
+            value = BentoCanvasRenderer.expLerp(value, target, dt, speed)
+            assertFalse("expLerp must never produce NaN", value.isNaN())
+            assertFalse("expLerp must never produce Infinity", value.isInfinite())
+            assertTrue("expLerp must converge monotonically upward", value >= prev)
+            assertTrue("expLerp must never overshoot target", value <= target)
+            prev = value
+        }
+        assertEquals("expLerp must converge to target within 2s at 60 FPS", target, value, 0.5f)
+
+        // NaN / Infinity guard
+        assertEquals(100f, BentoCanvasRenderer.expLerp(Float.NaN, 100f, dt, speed), 0.001f)
+        assertEquals(50f, BentoCanvasRenderer.expLerp(50f, Float.NaN, dt, speed), 0.001f)
+        assertEquals(0f, BentoCanvasRenderer.expLerp(Float.NaN, Float.POSITIVE_INFINITY, dt, speed), 0.001f)
+    }
+
+    @Test
+    fun testHeadlightsAlertSuppressionAndAutoDismissInEngine() {
+        val settings = FakeSettingsStore(initialTankLiters = 30f, initialCalibrated = true, initialHeadlightsReminder = true)
+        val engine = TelemetryEngine(
+            settingsRepo = settings,
+            solarDarknessProvider = { true },
+            persistenceDispatcher = Dispatchers.Unconfined
+        )
+        engine.updateConnectionStatus(connected = true, demo = false, message = "Connected")
+        engine.updateCarContextDarkMode(false)
+
+        var ts = 1_700_000_000_000L
+        // Drive 7s in darkness with isCarContextDarkMode == false -> triggers alert
+        for (i in 0 until 7) {
+            ts += 1_000L
+            engine.processSnapshot(
+                RawObdSnapshot(rpm = 1800, speedKmh = 45, coolantTempC = 85, timestampMs = ts)
+            )
+        }
+        assertTrue("Headlights alert must activate after > 5s driving in darkness", engine.state.value.headlightsAlertActive)
+        assertTrue("Reason must be populated", engine.state.value.headlightsAlertReason.isNotBlank())
+
+        // Dismiss -> immediately clears and suppresses for rest of trip
+        engine.dismissHeadlightsAlert(nowMs = ts)
+        assertFalse("Dismissing must clear headlightsAlertActive", engine.state.value.headlightsAlertActive)
+        assertTrue("Dismissing must set suppression flag", engine.isHeadlightsAlertSuppressed(nowMs = ts + 10_000L))
+
+        // Continue driving 10s -> must NOT re-trigger during this trip
+        for (i in 0 until 10) {
+            ts += 1_000L
+            engine.processSnapshot(
+                RawObdSnapshot(rpm = 1800, speedKmh = 45, coolantTempC = 85, timestampMs = ts)
+            )
+        }
+        assertFalse("Alert must stay suppressed for the rest of the trip", engine.state.value.headlightsAlertActive)
+
+        // New engine instance to verify 25s auto-dismiss
+        val engine2 = TelemetryEngine(
+            settingsRepo = settings,
+            solarDarknessProvider = { true },
+            persistenceDispatcher = Dispatchers.Unconfined
+        )
+        engine2.updateConnectionStatus(connected = true, demo = false, message = "Connected")
+        engine2.updateCarContextDarkMode(false)
+        var ts2 = 1_700_010_000_000L
+        for (i in 0 until 7) {
+            ts2 += 1_000L
+            engine2.processSnapshot(
+                RawObdSnapshot(rpm = 1800, speedKmh = 45, coolantTempC = 85, timestampMs = ts2)
+            )
+        }
+        assertTrue("Alert must be active before 25s timeout", engine2.state.value.headlightsAlertActive)
+
+        // Advance 26s -> must auto-dismiss
+        for (i in 0 until 26) {
+            ts2 += 1_000L
+            engine2.processSnapshot(
+                RawObdSnapshot(rpm = 1800, speedKmh = 45, coolantTempC = 85, timestampMs = ts2)
+            )
+        }
+        assertFalse("Alert must auto-dismiss after 25s", engine2.state.value.headlightsAlertActive)
     }
 }

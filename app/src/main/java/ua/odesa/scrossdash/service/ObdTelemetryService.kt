@@ -1,5 +1,6 @@
 package ua.odesa.scrossdash.service
 
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -23,6 +24,8 @@ class ObdTelemetryService : Service() {
         const val CHANNEL_ID = "scross_telemetry_channel"
         const val ACTION_CAR_BT_CONNECTED = "ua.odesa.scrossdash.action.CAR_BT_CONNECTED"
         const val ACTION_CAR_BT_DISCONNECTED = "ua.odesa.scrossdash.action.CAR_BT_DISCONNECTED"
+        const val ECU_WAKEUP_SILENT_TIMEOUT_SEC = 45
+        const val POST_TRIP_IDLE_SHUTDOWN_SEC = 15
 
         @Volatile
         var isRunning: Boolean = false
@@ -32,8 +35,9 @@ class ObdTelemetryService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var carConnection: CarConnection? = null
     private var isProjectionActive = false
-    private var idleTimeoutJob: Job? = null
-    private var disconnectWatchdogJob: Job? = null
+    private var watchdogJob: Job? = null
+    private var sawActiveTripThisSession = false
+    private var lastNotificationText: String = ""
 
     private val carConnectionObserver = Observer<Int> { connectionType ->
         when (connectionType) {
@@ -53,20 +57,30 @@ class ObdTelemetryService : Service() {
         isRunning = true
         createNotificationChannel()
 
-        // Start in foreground immediately to satisfy Android foreground service requirements
-        val initialNotification = buildNotification("Очікування проекції Android Auto...")
-        startForegroundSafe(initialNotification)
+        // Start in foreground immediately and start OBDII without waiting for Android Auto projection
+        val initialText = "Підключення до OBDII..."
+        lastNotificationText = initialText
+        if (!startForegroundSafe(buildNotification(initialText))) {
+            isRunning = false
+            return
+        }
 
-        // Start observing Android Auto connection state
+        val app = application as SCrossApplication
+        sawActiveTripThisSession = app.telemetryEngine.isTripActiveNow()
+        app.obdManager.start()
+        if (app.settingsRepository.settings.value.autoParkingEnabled) {
+            ParkingLocationHelper.updateCachedCarLocation(this)
+        }
+
+        // Keep observing Android Auto connection state as a secondary backup trigger
         carConnection = CarConnection(applicationContext).apply {
             type.observeForever(carConnectionObserver)
         }
 
-        // Idle Timeout Guard: If woken up by Bluetooth but projection does not start within 20s, shut down
-        startIdleTimeoutGuard()
+        startEcuObdWatchdog()
     }
 
-    private fun startForegroundSafe(notification: Notification) {
+    private fun startForegroundSafe(notification: Notification): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val baseType = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
             val targetType = if (ParkingLocationHelper.hasLocationPermission(this)) {
@@ -74,50 +88,76 @@ class ObdTelemetryService : Service() {
             } else {
                 baseType
             }
-            try {
+            return try {
                 startForeground(NOTIFICATION_ID, notification, targetType)
+                true
             } catch (_: SecurityException) {
-                startForeground(NOTIFICATION_ID, notification, baseType)
+                try {
+                    startForeground(NOTIFICATION_ID, notification, baseType)
+                    true
+                } catch (_: SecurityException) {
+                    stopSelf()
+                    false
+                } catch (e: IllegalStateException) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
+                        stopSelf()
+                    } else {
+                        stopSelf()
+                    }
+                    false
+                }
+            } catch (e: IllegalStateException) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
+                    stopSelf()
+                } else {
+                    stopSelf()
+                }
+                false
             }
         } else {
-            startForeground(NOTIFICATION_ID, notification)
+            return try {
+                startForeground(NOTIFICATION_ID, notification)
+                true
+            } catch (_: SecurityException) {
+                stopSelf()
+                false
+            } catch (_: IllegalStateException) {
+                stopSelf()
+                false
+            }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!isRunning) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        val app = application as SCrossApplication
         when (intent?.action) {
-            ACTION_CAR_BT_CONNECTED -> {
-                // If woken up by Bluetooth, reset idle timer and wait for projection
-                if (!isProjectionActive) {
-                    startIdleTimeoutGuard()
+            ACTION_CAR_BT_CONNECTED, null -> {
+                app.obdManager.start()
+                sawActiveTripThisSession = app.telemetryEngine.isTripActiveNow()
+                if (app.settingsRepository.settings.value.autoParkingEnabled) {
+                    ParkingLocationHelper.updateCachedCarLocation(this)
                 }
+                startEcuObdWatchdog()
             }
             ACTION_CAR_BT_DISCONNECTED -> {
-                // Fallback: car Bluetooth disconnected
-                onProjectionEnded()
+                if (app.settingsRepository.settings.value.autoParkingEnabled) {
+                    ParkingLocationHelper.updateCachedCarLocation(this)
+                }
+                // Do NOT kill OBD immediately on BT disconnect (e.g., Suzuki CAR auto-unpair or before AAWireless takes over)
+                if (watchdogJob?.isActive != true) {
+                    startEcuObdWatchdog()
+                }
             }
         }
-        return START_STICKY
-    }
-
-    private fun startIdleTimeoutGuard() {
-        idleTimeoutJob?.cancel()
-        idleTimeoutJob = serviceScope.launch {
-            delay(20_000L) // 20 seconds
-            val app = application as SCrossApplication
-            if (!isProjectionActive && !app.telemetryEngine.isTripActiveNow() && !app.telemetryEngine.isObdConnectedAndAwake()) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-            }
-        }
+        return START_NOT_STICKY
     }
 
     private fun onProjectionStarted() {
         isProjectionActive = true
-        idleTimeoutJob?.cancel()
-        idleTimeoutJob = null
-        disconnectWatchdogJob?.cancel()
-        disconnectWatchdogJob = null
 
         val app = application as SCrossApplication
         app.telemetryEngine.setAndroidAutoProjectionActive(true)
@@ -126,13 +166,14 @@ class ObdTelemetryService : Service() {
             ParkingLocationHelper.updateCachedCarLocation(this)
         }
 
-        val activeNotification = buildNotification("S-Cross 48V: запис телеметрії в Android Auto")
-        startForegroundSafe(activeNotification)
+        updateNotificationIfChanged("Запис телеметрії в Android Auto")
+        if (watchdogJob?.isActive != true) {
+            startEcuObdWatchdog()
+        }
     }
 
     private fun onProjectionEnded() {
         isProjectionActive = false
-        idleTimeoutJob?.cancel()
 
         val app = application as SCrossApplication
         if (app.settingsRepository.settings.value.autoParkingEnabled) {
@@ -141,47 +182,79 @@ class ObdTelemetryService : Service() {
         app.telemetryEngine.setAndroidAutoProjectionActive(false)
 
         if (app.telemetryEngine.isObdConnectedAndAwake() || app.telemetryEngine.isTripActiveNow()) {
-            val notificationManager = getSystemService(NotificationManager::class.java)
-            notificationManager?.notify(
-                NOTIFICATION_ID,
-                buildNotification("S-Cross 48V: фоновий запис поїздки (OBDII)")
-            )
-            startDisconnectWatchdog()
+            updateNotificationIfChanged("Фоновий запис поїздки (OBDII)")
+            if (watchdogJob?.isActive != true) {
+                startEcuObdWatchdog()
+            }
         } else {
             shutdownServiceCleanly()
         }
     }
 
-    private fun startDisconnectWatchdog() {
-        disconnectWatchdogJob?.cancel()
-        disconnectWatchdogJob = serviceScope.launch {
+    private fun startEcuObdWatchdog() {
+        watchdogJob?.cancel()
+        watchdogJob = serviceScope.launch {
             val app = application as SCrossApplication
-            var idleAfterFinishSec = 0
-            while (isActive && !isProjectionActive) {
+            val engine = app.telemetryEngine
+            var silentNoTripSec = 0
+            var postTripIdleSec = 0
+
+            while (isActive) {
                 delay(5_000L)
-                if (isProjectionActive) break
-                if (app.telemetryEngine.checkDisconnectedTimeout()) {
+
+                val tripActive = engine.isTripActiveNow()
+                val obdAwake = engine.isObdConnectedAndAwake()
+                val rpm = engine.state.value.rpm
+
+                if (tripActive) {
+                    sawActiveTripThisSession = true
+                    silentNoTripSec = 0
+                    postTripIdleSec = 0
+                    if (!isProjectionActive) {
+                        updateNotificationIfChanged("Фоновий запис поїздки (OBDII)")
+                    }
+                }
+
+                if (engine.checkDisconnectedTimeout()) {
                     shutdownServiceCleanly()
                     break
                 }
-                if (!app.telemetryEngine.isTripActiveNow() && !app.telemetryEngine.isObdConnectedAndAwake()) {
-                    idleAfterFinishSec += 5
-                    if (idleAfterFinishSec >= 15) {
-                        shutdownServiceCleanly()
-                        break
+
+                if (sawActiveTripThisSession && !tripActive) {
+                    if (!isProjectionActive && (!obdAwake || rpm == 0)) {
+                        postTripIdleSec += 5
+                        if (postTripIdleSec >= POST_TRIP_IDLE_SHUTDOWN_SEC) {
+                            shutdownServiceCleanly()
+                            break
+                        }
+                    } else {
+                        postTripIdleSec = 0
                     }
-                } else {
-                    idleAfterFinishSec = 0
+                } else if (!sawActiveTripThisSession && !tripActive) {
+                    if (!isProjectionActive && (!obdAwake || rpm == 0)) {
+                        silentNoTripSec += 5
+                        if (silentNoTripSec >= ECU_WAKEUP_SILENT_TIMEOUT_SEC) {
+                            shutdownServiceCleanly()
+                            break
+                        }
+                    } else {
+                        silentNoTripSec = 0
+                    }
                 }
             }
         }
     }
 
+    private fun updateNotificationIfChanged(contentText: String) {
+        if (lastNotificationText == contentText) return
+        lastNotificationText = contentText
+        val notificationManager = getSystemService(NotificationManager::class.java)
+        notificationManager?.notify(NOTIFICATION_ID, buildNotification(contentText))
+    }
+
     private fun shutdownServiceCleanly() {
-        disconnectWatchdogJob?.cancel()
-        disconnectWatchdogJob = null
-        idleTimeoutJob?.cancel()
-        idleTimeoutJob = null
+        watchdogJob?.cancel()
+        watchdogJob = null
 
         val app = application as SCrossApplication
         app.csvLogger.flush()
@@ -216,7 +289,7 @@ class ObdTelemetryService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("S-Cross 48V: запис телеметрії в Android Auto")
+            .setContentTitle("S-Cross 48V: телеметрія")
             .setContentText(contentText)
             .setSmallIcon(R.drawable.ic_stat_scross)
             .setContentIntent(pendingIntent)
@@ -227,8 +300,7 @@ class ObdTelemetryService : Service() {
 
     override fun onDestroy() {
         isRunning = false
-        idleTimeoutJob?.cancel()
-        disconnectWatchdogJob?.cancel()
+        watchdogJob?.cancel()
         carConnection?.type?.removeObserver(carConnectionObserver)
         serviceScope.cancel()
         super.onDestroy()

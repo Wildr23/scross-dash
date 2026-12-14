@@ -91,7 +91,9 @@ class SettingsRepository(context: Context) : SettingsStore {
             supabaseEmail = prefs.getString("supabase_email", "") ?: "",
             supabaseUserId = prefs.getString("supabase_user_id", "") ?: "",
             supabaseAutoBackupEnabled = prefs.getBoolean("supabase_auto_backup_enabled", true),
-            supabaseLastSyncMs = prefs.getLong("supabase_last_sync_ms", 0L)
+            supabaseLastSyncMs = prefs.getLong("supabase_last_sync_ms", 0L),
+            autoUnpairCarBtOnDisconnect = prefs.getBoolean("auto_unpair_car_bt_on_disconnect", false),
+            lastAutoUnpairStatus = prefs.getString("last_auto_unpair_status", "") ?: ""
         )
     }
 
@@ -305,6 +307,16 @@ class SettingsRepository(context: Context) : SettingsStore {
     fun setDemoMode(enabled: Boolean) {
         prefs.edit().putBoolean("demo_mode", enabled).apply()
         _settings.value = _settings.value.copy(demoMode = enabled)
+    }
+
+    fun setAutoUnpairCarBtOnDisconnect(enabled: Boolean) {
+        prefs.edit().putBoolean("auto_unpair_car_bt_on_disconnect", enabled).apply()
+        _settings.value = _settings.value.copy(autoUnpairCarBtOnDisconnect = enabled)
+    }
+
+    fun saveLastAutoUnpairStatus(status: String) {
+        prefs.edit().putString("last_auto_unpair_status", status).apply()
+        _settings.value = _settings.value.copy(lastAutoUnpairStatus = status)
     }
 
     override fun saveRemainingTankLiters(liters: Float) {

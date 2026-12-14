@@ -8,11 +8,38 @@ import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
 class BentoCanvasRenderer {
+
+    companion object {
+        const val RESET_CONFIRM_WINDOW_MS = 3_000L
+        const val HEADLIGHTS_AUTO_DISMISS_MS = 25_000L
+        private val HEADLIGHT_BEAM_OFFSETS = floatArrayOf(-0.62f, -0.21f, 0.21f, 0.62f)
+
+        fun normalizeEcoSubScoreFraction(score: Int): Float = (score / 100f).coerceIn(0f, 1f)
+
+        fun expLerp(current: Float, target: Float, dtSec: Float, speed: Float): Float {
+            if (!target.isFinite()) return if (current.isFinite()) current else 0f
+            if (!current.isFinite()) return target
+            val dt = dtSec.coerceIn(0f, 0.25f)
+            if (dt <= 0f || speed <= 0f) return current
+            val alpha = (1.0 - exp((-dt * speed).toDouble())).toFloat().coerceIn(0f, 1f)
+            val next = current + (target - current) * alpha
+            return if (abs(target - next) < 0.0005f) target else next
+        }
+
+        fun formatTankCapacityLabel(tankCapacityLiters: Float): String {
+            return if (abs(tankCapacityLiters - tankCapacityLiters.roundToInt()) < 0.05f) {
+                "${tankCapacityLiters.roundToInt()} Л"
+            } else {
+                String.format(Locale.US, "%.1f Л", tankCapacityLiters)
+            }
+        }
+    }
 
     enum class ActiveOverlay {
         NONE,
@@ -25,15 +52,47 @@ class BentoCanvasRenderer {
     var activeOverlay: ActiveOverlay = ActiveOverlay.NONE
         private set
 
+    // 2-tap trip reset confirmation deadline (ms)
+    private var resetConfirmDeadlineMs: Long = 0L
+
+    fun isResetConfirmPending(nowMs: Long = System.currentTimeMillis()): Boolean {
+        return resetConfirmDeadlineMs > nowMs
+    }
+
     // Overlay expand/collapse animation progress (0.0f = 2x2 grid, 1.0f = full overlay)
     var animProgress: Float = 0f
     private var animatingOverlay: ActiveOverlay = ActiveOverlay.NONE
     private var originCardRect = RectF()
     private var fullOverlayRect = RectF()
 
-    // Continuous 25fps hybrid energy flow animation phase [0f, 1f)
+    // Continuous 60fps hybrid energy flow animation phase [0f, 1f)
     var flowPhase: Float = 0f
         private set
+
+    // Frame-rate-independent display smoothing state (interpolated between ~550ms ELM327 polls)
+    private var smoothingInitialized: Boolean = false
+    var displayRpm: Float = 0f
+        private set
+    var displayBoostBar: Float = 0f
+        private set
+    var displayInstantFuel: Float = 0f
+        private set
+    var displayEcoAccelFrac: Float = 0f
+        private set
+    var displayEcoCruiseFrac: Float = 0f
+        private set
+    var displayEcoBrakeFrac: Float = 0f
+        private set
+
+    // Full-screen Headlights Reminder modal state & hitbox
+    var isHeadlightsOverlayVisible: Boolean = false
+        private set
+    private var headlightsOverlayShownAtMs: Long = 0L
+    private var headlightsAutoDismissed: Boolean = false
+    val headlightDismissButtonRect = RectF()
+    private val headlightOverlayRect = RectF()
+    private val headlightLampOvalRect = RectF()
+    private val headlightIconPath = Path()
 
     // 2x2 Card Hitboxes + Center MHEV Hub Hit Geometry
     private var card1FuelRect = RectF()
@@ -166,6 +225,73 @@ class BentoCanvasRenderer {
     }
     private val accentPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
+    // Pre-allocated paints for Full-Screen Headlights Reminder overlay (zero per-frame allocations)
+    private val headlightScrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.argb(235, 6, 10, 20) // ~92% high-contrast dark scrim
+    }
+    private val headlightAmberPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#FFB300")
+    }
+    private val headlightBeamPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        color = Color.WHITE
+    }
+    private val headlightButtonPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#FFB300")
+    }
+    private val headlightButtonTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        color = Color.parseColor("#0B1324")
+    }
+
+    fun snapInterpolatedValues(state: DashboardState) {
+        displayRpm = state.rpm.toFloat()
+        displayBoostBar = state.boostBar
+        displayInstantFuel = state.instantFuelValue.toFloatOrNull() ?: 0f
+        displayEcoAccelFrac = normalizeEcoSubScoreFraction(state.eco.accelSmoothness)
+        displayEcoCruiseFrac = normalizeEcoSubScoreFraction(state.eco.speedSteadiness)
+        displayEcoBrakeFrac = normalizeEcoSubScoreFraction(state.eco.brakingRegen)
+        smoothingInitialized = true
+    }
+
+    fun stepAnimations(dtSec: Float, state: DashboardState) {
+        advanceFlowPhase(dtSec, state.hybridMode, state.rpm)
+        updateInterpolatedValues(dtSec, state)
+    }
+
+    fun updateInterpolatedValues(dtSec: Float, state: DashboardState) {
+        if (!smoothingInitialized) {
+            snapInterpolatedValues(state)
+            return
+        }
+        displayRpm = expLerp(displayRpm, state.rpm.toFloat(), dtSec, 9.0f)
+        displayBoostBar = expLerp(displayBoostBar, state.boostBar, dtSec, 10.0f)
+        val targetInstantFuel = state.instantFuelValue.toFloatOrNull() ?: 0f
+        displayInstantFuel = expLerp(displayInstantFuel, targetInstantFuel, dtSec, 8.5f)
+        displayEcoAccelFrac = expLerp(
+            displayEcoAccelFrac,
+            normalizeEcoSubScoreFraction(state.eco.accelSmoothness),
+            dtSec,
+            6.5f
+        )
+        displayEcoCruiseFrac = expLerp(
+            displayEcoCruiseFrac,
+            normalizeEcoSubScoreFraction(state.eco.speedSteadiness),
+            dtSec,
+            6.5f
+        )
+        displayEcoBrakeFrac = expLerp(
+            displayEcoBrakeFrac,
+            normalizeEcoSubScoreFraction(state.eco.brakingRegen),
+            dtSec,
+            6.5f
+        )
+    }
+
     fun advanceFlowPhase(deltaSec: Float, hybridMode: HybridMode, rpm: Int): Float {
         val cyclesPerSec = when (hybridMode) {
             HybridMode.TORQUE_ASSIST -> 0.72f
@@ -200,14 +326,36 @@ class BentoCanvasRenderer {
         x: Float,
         y: Float,
         onResetTripConfirmed: () -> Unit,
-        startAnimation: (open: Boolean) -> Unit
+        startAnimation: (open: Boolean) -> Unit,
+        nowMs: Long = System.currentTimeMillis(),
+        onRequestRedraw: (() -> Unit)? = null,
+        onDismissHeadlightsAlert: (() -> Unit)? = null
     ) {
+        if (isHeadlightsOverlayVisible) {
+            if (headlightDismissButtonRect.contains(x, y)) {
+                isHeadlightsOverlayVisible = false
+                headlightsOverlayShownAtMs = 0L
+                headlightsAutoDismissed = true
+                headlightDismissButtonRect.setEmpty()
+                onDismissHeadlightsAlert?.invoke()
+                onRequestRedraw?.invoke()
+            }
+            return
+        }
+
         if (activeOverlay != ActiveOverlay.NONE) {
             if (activeOverlay == ActiveOverlay.TRIP_DETAILS && resetTripButtonRect.contains(x, y)) {
-                onResetTripConfirmed()
-                startAnimation(false)
+                if (isResetConfirmPending(nowMs)) {
+                    resetConfirmDeadlineMs = 0L
+                    onResetTripConfirmed()
+                    startAnimation(false)
+                } else {
+                    resetConfirmDeadlineMs = nowMs + RESET_CONFIRM_WINDOW_MS
+                    onRequestRedraw?.invoke()
+                }
                 return
             }
+            resetConfirmDeadlineMs = 0L
             startAnimation(false)
             return
         }
@@ -252,6 +400,7 @@ class BentoCanvasRenderer {
         activeOverlay = ActiveOverlay.NONE
         animatingOverlay = ActiveOverlay.NONE
         animProgress = 0f
+        resetConfirmDeadlineMs = 0L
         resetTripButtonRect.setEmpty()
     }
 
@@ -260,9 +409,13 @@ class BentoCanvasRenderer {
         area: Rect,
         state: DashboardState,
         isDarkMode: Boolean = true,
-        extras: AutoCockpitExtras = AutoCockpitExtras()
+        extras: AutoCockpitExtras = AutoCockpitExtras(),
+        nowMs: Long = System.currentTimeMillis()
     ) {
         this.isDarkTheme = isDarkMode
+        if (!smoothingInitialized) {
+            snapInterpolatedValues(state)
+        }
 
         val cw = canvas.width.coerceAtLeast(1)
         val ch = canvas.height.coerceAtLeast(1)
@@ -391,6 +544,32 @@ class BentoCanvasRenderer {
                 tmpRect
             }
             drawOverlay(canvas, curRect, state, animProgress, isCompact, extras, hybridPrimary)
+        }
+
+        // Full-Screen High-Contrast Headlights Reminder Overlay (highest visual priority, 25s auto-dismiss)
+        if (!state.headlightsAlertActive) {
+            isHeadlightsOverlayVisible = false
+            headlightsOverlayShownAtMs = 0L
+            headlightsAutoDismissed = false
+            headlightDismissButtonRect.setEmpty()
+        } else if (!headlightsAutoDismissed) {
+            if (headlightsOverlayShownAtMs == 0L) {
+                headlightsOverlayShownAtMs = nowMs
+            }
+            if ((nowMs - headlightsOverlayShownAtMs) >= HEADLIGHTS_AUTO_DISMISS_MS) {
+                isHeadlightsOverlayVisible = false
+                headlightsAutoDismissed = true
+                headlightDismissButtonRect.setEmpty()
+            } else {
+                isHeadlightsOverlayVisible = true
+                headlightOverlayRect.set(
+                    area.left.toFloat(),
+                    effectiveTop,
+                    area.right.toFloat(),
+                    area.bottom.toFloat()
+                )
+                drawHeadlightsReminderOverlay(canvas, headlightOverlayRect, state, isCompact)
+            }
         }
 
         canvas.restore()
@@ -573,7 +752,8 @@ class BentoCanvasRenderer {
         }
 
         if (!isCompact && (state.speedKmh > 0 || state.rpm > 0)) {
-            val driveTag = "• ${state.speedKmh} км/г • ${state.rpm} об"
+            val smoothedRpm = displayRpm.roundToInt().coerceAtLeast(0)
+            val driveTag = "• ${state.speedKmh} км/г • $smoothedRpm об"
             val driveW = semiBoldPaint.measureText(driveTag)
             if (titleEnd + driveW + 16f + rightStatusWidth <= statusRight) {
                 semiBoldPaint.color = hybridAccent
@@ -800,7 +980,12 @@ class BentoCanvasRenderer {
         drawGlassCardContainer(canvas, rect, neonColor, radius = if (isCompact) 18f else 22f)
         val pad = if (isCompact) 11f else 16f
 
-        val instantPillText = "${state.instantFuelValue} ${state.instantFuelUnit}"
+        val formattedInstantFuel = if (state.instantFuelValue.toFloatOrNull() != null) {
+            String.format(Locale.US, "%.1f", displayInstantFuel.coerceAtLeast(0f))
+        } else {
+            state.instantFuelValue
+        }
+        val instantPillText = "$formattedInstantFuel ${state.instantFuelUnit}"
         val pillBg = if (isDarkTheme) Color.parseColor("#BF102A45") else Color.parseColor("#D9E0F2FE")
         val pillFg = if (isDarkTheme) Color.parseColor("#7DD3FC") else Color.parseColor("#0369A1")
         val pillLeft = drawTopRightPill(canvas, rect, pad, instantPillText, pillBg, pillFg, isCompact, withAlpha(neonColor, 140))
@@ -811,7 +996,7 @@ class BentoCanvasRenderer {
         val titleMaxW = (pillLeft - (rect.left + pad) - 6f).coerceAtLeast(40f)
         canvas.drawText(ellipsize(rawTitle, titleMaxW, titlePaint), rect.left + pad, rect.top + 32f, titlePaint)
 
-        val avgStr = if (state.tripDistanceKm >= 0.1f && state.averageConsumption100Km > 0.1f) {
+        val avgStr = if (state.tripDistanceKm >= 0.15f && state.averageConsumption100Km > 0.1f) {
             String.format(Locale.US, "%.1f", state.averageConsumption100Km)
         } else {
             "—"
@@ -1002,9 +1187,9 @@ class BentoCanvasRenderer {
             val availH = (rect.bottom - 10f - barsStartTop).coerceAtLeast(78f)
             val rowStep = availH / 3f
 
-            drawMiniSubScoreRow(canvas, barsLeft, barsRight, barsStartTop, "Плавність", state.eco.accelSmoothness / 30f, if (isDarkTheme) Color.parseColor("#10B981") else Color.parseColor("#047857"))
-            drawMiniSubScoreRow(canvas, barsLeft, barsRight, barsStartTop + rowStep, "Потік", state.eco.speedSteadiness / 40f, if (isDarkTheme) Color.parseColor("#00D2FF") else Color.parseColor("#0284C7"))
-            drawMiniSubScoreRow(canvas, barsLeft, barsRight, barsStartTop + rowStep * 2f, "Накат", state.eco.brakingRegen / 30f, if (isDarkTheme) Color.parseColor("#A78BFA") else Color.parseColor("#6D28D9"))
+            drawMiniSubScoreRow(canvas, barsLeft, barsRight, barsStartTop, "Плавність", displayEcoAccelFrac, if (isDarkTheme) Color.parseColor("#10B981") else Color.parseColor("#047857"))
+            drawMiniSubScoreRow(canvas, barsLeft, barsRight, barsStartTop + rowStep, "Потік", displayEcoCruiseFrac, if (isDarkTheme) Color.parseColor("#00D2FF") else Color.parseColor("#0284C7"))
+            drawMiniSubScoreRow(canvas, barsLeft, barsRight, barsStartTop + rowStep * 2f, "Накат", displayEcoBrakeFrac, if (isDarkTheme) Color.parseColor("#A78BFA") else Color.parseColor("#6D28D9"))
         } else {
             semiBoldPaint.textSize = 18f
             semiBoldPaint.color = if (isDarkTheme) Color.parseColor("#E2E8F0") else Color.parseColor("#1E293B")
@@ -1340,7 +1525,8 @@ class BentoCanvasRenderer {
 
             when (activeOverlay) {
                 ActiveOverlay.GAS_STATION_REFUEL -> {
-                    val title = if (isNarrow) "РЕЖИМ АЗС (47 Л)" else "РЕЖИМ АЗС (БАК 47 Л)"
+                    val capLabel = formatTankCapacityLabel(state.fuelTank.tankCapacityLiters)
+                    val title = if (isNarrow) "РЕЖИМ АЗС ($capLabel)" else "РЕЖИМ АЗС (БАК $capLabel)"
                     bigNumberPaint.textSize = if (isNarrow) 22f else 28f
                     bigNumberPaint.color = if (isDarkTheme) Color.parseColor("#38BDF8") else Color.parseColor("#0284C7")
                     canvas.drawText(title, rect.left + pad, rect.top + 42f, bigNumberPaint)
@@ -1401,7 +1587,7 @@ class BentoCanvasRenderer {
                     canvas.drawText(title, rect.left + pad, rect.top + 42f, bigNumberPaint)
 
                     val maxW = rect.width() - pad * 2f
-                    val avgDisp = if (state.tripDistanceKm >= 0.1f) {
+                    val avgDisp = if (state.tripDistanceKm >= 0.15f && state.averageConsumption100Km > 0.1f) {
                         String.format(Locale.US, "%.1f л/100км", state.averageConsumption100Km)
                     } else {
                         "—"
@@ -1426,13 +1612,19 @@ class BentoCanvasRenderer {
                     val line3 = String.format(Locale.US, "⚡ MHEV економія: %s (≈ %.0f грн)", savedStr, state.hybridSavedUah)
                     canvas.drawText(fitText(line3, maxW, semiBoldPaint, 15f), rect.left + pad, rect.top + rect.height() * 0.66f, semiBoldPaint)
 
-                    val btnWidth = min(280f, rect.width() - pad * 2f)
+                    val isConfirmingReset = isResetConfirmPending()
+                    val btnWidth = min(if (isConfirmingReset) 320f else 280f, rect.width() - pad * 2f)
                     resetTripButtonRect.set(rect.left + pad, rect.bottom - 66f, rect.left + pad + btnWidth, rect.bottom - 14f)
-                    accentPaint.color = Color.parseColor("#DC2626")
+                    accentPaint.color = if (isConfirmingReset) Color.parseColor("#B91C1C") else Color.parseColor("#DC2626")
                     canvas.drawRoundRect(resetTripButtonRect, 14f, 14f, accentPaint)
+                    if (isConfirmingReset) {
+                        innerBoxBorderPaint.color = Color.parseColor("#FBBF24")
+                        canvas.drawRoundRect(resetTripButtonRect, 14f, 14f, innerBoxBorderPaint)
+                    }
                     titlePaint.textSize = if (isNarrow) 18f else 20f
                     titlePaint.color = Color.WHITE
-                    drawCenteredText(canvas, "🔄 Скинути поїздку", resetTripButtonRect, titlePaint)
+                    val resetLabel = if (isConfirmingReset) "Підтвердити скидання?" else "🔄 Скинути поїздку"
+                    drawCenteredText(canvas, fitText(resetLabel, btnWidth - 16f, titlePaint, 14f), resetTripButtonRect, titlePaint)
 
                     if (!isNarrow) {
                         subTextPaint.textSize = 16f
@@ -1450,9 +1642,9 @@ class BentoCanvasRenderer {
 
                     val rowStart = rect.top + 72f
                     val step = (rect.height() - 132f) / 3f
-                    drawProgressBarRow(canvas, rect.left + pad, rowStart, rect.right - pad, "1. Плавний старт (до 30 балів)", (state.eco.accelSmoothness * 100f / 30f).roundToInt(), isEco = true)
-                    drawProgressBarRow(canvas, rect.left + pad, rowStart + step, rect.right - pad, "2. Рух у потоці (до 40 балів)", (state.eco.speedSteadiness * 100f / 40f).roundToInt(), isEco = true)
-                    drawProgressBarRow(canvas, rect.left + pad, rowStart + step * 2f, rect.right - pad, "3. Накат і рекуперація MHEV (до 30 балів)", (state.eco.brakingRegen * 100f / 30f).roundToInt(), isEco = true)
+                    drawProgressBarRow(canvas, rect.left + pad, rowStart, rect.right - pad, "1. Плавний старт (до 30 балів)", (displayEcoAccelFrac * 100f).roundToInt(), isEco = true)
+                    drawProgressBarRow(canvas, rect.left + pad, rowStart + step, rect.right - pad, "2. Рух у потоці (до 40 балів)", (displayEcoCruiseFrac * 100f).roundToInt(), isEco = true)
+                    drawProgressBarRow(canvas, rect.left + pad, rowStart + step * 2f, rect.right - pad, "3. Накат і рекуперація MHEV (до 30 балів)", (displayEcoBrakeFrac * 100f).roundToInt(), isEco = true)
 
                     semiBoldPaint.textSize = if (isNarrow) 16f else 19f
                     semiBoldPaint.color = if (isDarkTheme) Color.parseColor("#38BDF8") else Color.parseColor("#0369A1")
@@ -1519,6 +1711,98 @@ class BentoCanvasRenderer {
             accentPaint.color = if (isEco) ecoScoreColor(clamped) else careScoreColor(clamped)
             canvas.drawRoundRect(subBarRect, 6.5f, 6.5f, accentPaint)
         }
+    }
+
+    private fun drawHeadlightsReminderOverlay(
+        canvas: Canvas,
+        rect: RectF,
+        state: DashboardState,
+        isCompact: Boolean
+    ) {
+        // 1. ~92% high-contrast dark scrim so nothing behind competes for attention
+        canvas.drawRect(rect, headlightScrimPaint)
+
+        val w = rect.width()
+        val h = rect.height()
+        val padH = if (isCompact) 18f else 36f
+        val padBottom = if (isCompact) 14f else 22f
+
+        // 2. Huge bottom ~30% pill dismiss button
+        val btnH = (h * 0.28f).coerceIn(72f, 136f)
+        val btnBottom = rect.bottom - padBottom
+        val btnTop = btnBottom - btnH
+        val btnLeft = rect.left + padH
+        val btnRight = rect.right - padH
+        headlightDismissButtonRect.set(btnLeft, btnTop, btnRight, btnBottom)
+
+        val btnRadius = btnH / 2f
+        canvas.drawRoundRect(headlightDismissButtonRect, btnRadius, btnRadius, headlightButtonPaint)
+
+        // Subtle crisp white inner highlight on button
+        cardInnerRimPaint.color = Color.argb(120, 255, 255, 255)
+        glassInnerRect.set(btnLeft + 2f, btnTop + 2f, btnRight - 2f, btnBottom - 2f)
+        canvas.drawRoundRect(glassInnerRect, (btnRadius - 2f).coerceAtLeast(8f), (btnRadius - 2f).coerceAtLeast(8f), cardInnerRimPaint)
+
+        headlightButtonTextPaint.textSize = if (isCompact) 24f else 34f
+        val btnLabel = fitText("ФАРИ УВІМКНЕНО", headlightDismissButtonRect.width() - 32f, headlightButtonTextPaint, 18f)
+        drawCenteredText(canvas, btnLabel, headlightDismissButtonRect, headlightButtonTextPaint)
+
+        // 3. Upper content zone (icon + bold title + 1-line reason subtitle)
+        val contentTop = rect.top + (if (isCompact) 14f else 20f)
+        val contentH = (btnTop - contentTop).coerceAtLeast(100f)
+        val cx = rect.centerX()
+
+        // Large unmistakable dipped-beam headlight icon (amber #FFB300 housing + crisp white beams)
+        val iconR = (contentH * 0.21f).coerceIn(26f, 48f)
+        val iconCy = contentTop + contentH * 0.28f
+        val housingCx = cx + iconR * 0.35f
+
+        // Soft amber halo behind icon
+        accentPaint.color = Color.argb(56, 255, 179, 0)
+        canvas.drawCircle(cx, iconCy, iconR * 1.65f, accentPaint)
+
+        // D-shaped amber headlight housing facing left
+        headlightIconPath.reset()
+        headlightLampOvalRect.set(
+            housingCx - iconR * 0.95f,
+            iconCy - iconR * 0.85f,
+            housingCx + iconR * 0.95f,
+            iconCy + iconR * 0.85f
+        )
+        headlightIconPath.arcTo(headlightLampOvalRect, -90f, 180f, true)
+        headlightIconPath.close()
+        canvas.drawPath(headlightIconPath, headlightAmberPaint)
+
+        // Vertical crisp white lens edge
+        headlightBeamPaint.strokeWidth = (iconR * 0.14f).coerceIn(4f, 7f)
+        canvas.drawLine(housingCx, iconCy - iconR * 0.82f, housingCx, iconCy + iconR * 0.82f, headlightBeamPaint)
+
+        // 4 crisp white slanted dipped-beam rays to the left
+        val beamStartX = housingCx - iconR * 0.32f
+        val beamEndX = housingCx - iconR * 1.42f
+        val beamDropY = iconR * 0.34f
+        for (offset in HEADLIGHT_BEAM_OFFSETS) {
+            val sy = iconCy + iconR * offset
+            canvas.drawLine(beamStartX, sy, beamEndX, sy + beamDropY, headlightBeamPaint)
+        }
+
+        // Bold large title
+        val maxTextW = (w - padH * 2f).coerceAtLeast(120f)
+        bigNumberPaint.textSize = if (isCompact) 26f else 40f
+        bigNumberPaint.color = Color.WHITE
+        val titleText = fitText("УВІМКНІТЬ БЛИЖНЄ СВІТЛО", maxTextW, bigNumberPaint, 18f)
+        val titleW = bigNumberPaint.measureText(titleText)
+        val titleY = contentTop + contentH * 0.69f
+        canvas.drawText(titleText, cx - titleW / 2f, titleY, bigNumberPaint)
+
+        // Clean 1-line subtitle with trigger reason
+        val reason = state.headlightsAlertReason.ifBlank { "Сутінки • Слабке освітлення" }
+        semiBoldPaint.textSize = if (isCompact) 18f else 24f
+        semiBoldPaint.color = Color.parseColor("#FDE68A")
+        val subText = fitText(reason, maxTextW, semiBoldPaint, 14f)
+        val subW = semiBoldPaint.measureText(subText)
+        val subY = contentTop + contentH * 0.87f
+        canvas.drawText(subText, cx - subW / 2f, subY, semiBoldPaint)
     }
 
     private fun drawCenteredText(canvas: Canvas, text: String, rect: RectF, paint: Paint) {

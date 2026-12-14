@@ -17,6 +17,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -24,6 +25,8 @@ import kotlinx.coroutines.withContext
 import ua.odesa.scrossdash.data.network.FuelChain
 import ua.odesa.scrossdash.data.network.FuelGrade
 import ua.odesa.scrossdash.data.network.SupabaseAuthResult
+import ua.odesa.scrossdash.receiver.CarBluetoothReceiver
+import ua.odesa.scrossdash.service.ObdTelemetryService
 import ua.odesa.scrossdash.service.ParkingLocationHelper
 import ua.odesa.scrossdash.service.TripNotificationHelper
 import ua.odesa.scrossdash.ui.PhoneDashboardScreen
@@ -41,7 +44,12 @@ class MainActivity : ComponentActivity() {
         hasLocationPermission = ParkingLocationHelper.hasLocationPermission(this)
         val app = application as SCrossApplication
         app.obdManager.refreshPairedDevices()
-        app.obdManager.start()
+        if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) ||
+            ObdTelemetryService.isRunning ||
+            app.settingsRepository.settings.value.demoMode
+        ) {
+            app.obdManager.start()
+        }
     }
 
     private val locationPermissionLauncher = registerForActivityResult(
@@ -87,7 +95,6 @@ class MainActivity : ComponentActivity() {
         hasLocationPermission = ParkingLocationHelper.hasLocationPermission(this)
         requestRuntimePermissions()
         app.obdManager.refreshPairedDevices()
-        app.obdManager.start()
 
         selectedInitialTab = intent?.getIntExtra(TripNotificationHelper.EXTRA_INITIAL_TAB, 0) ?: 0
 
@@ -279,6 +286,14 @@ class MainActivity : ComponentActivity() {
                             Toast.makeText(this@MainActivity, res.messageUk, Toast.LENGTH_LONG).show()
                             onDone(res.messageUk)
                         }
+                    },
+                    onAutoUnpairCarBtChanged = { enabled ->
+                        app.settingsRepository.setAutoUnpairCarBtOnDisconnect(enabled)
+                    },
+                    onTestUnpairSuzukiCar = {
+                        val status = CarBluetoothReceiver.testUnpairSuzukiCarNow(this@MainActivity)
+                        app.obdManager.refreshPairedDevices()
+                        Toast.makeText(this@MainActivity, status, Toast.LENGTH_LONG).show()
                     }
                 )
             }
@@ -309,6 +324,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        val app = application as SCrossApplication
+        app.obdManager.start()
+    }
+
     override fun onResume() {
         super.onResume()
         hasLocationPermission = ParkingLocationHelper.hasLocationPermission(this)
@@ -319,6 +340,16 @@ class MainActivity : ComponentActivity() {
         app.syncHomeAssistantIfPending()
         app.syncFuelPriceIfDue()
         app.syncSupabaseIfPending()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        val app = application as SCrossApplication
+        val inActiveCarSession = ObdTelemetryService.isRunning || app.telemetryEngine.isTripActiveNow()
+        val isDemoMode = app.settingsRepository.settings.value.demoMode
+        if (!inActiveCarSession && !isDemoMode) {
+            app.obdManager.stop()
+        }
     }
 
     private fun requestRuntimePermissions() {

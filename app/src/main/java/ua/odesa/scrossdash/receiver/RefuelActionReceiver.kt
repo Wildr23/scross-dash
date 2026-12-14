@@ -10,6 +10,7 @@ class RefuelActionReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_CONFIRM_REFUEL = "ua.odesa.scrossdash.action.CONFIRM_REFUEL"
         const val ACTION_DISMISS_REFUEL = "ua.odesa.scrossdash.action.DISMISS_REFUEL"
+        const val ACTION_DISMISS_HEADLIGHTS = "ua.odesa.scrossdash.action.DISMISS_HEADLIGHTS"
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -22,6 +23,10 @@ class RefuelActionReceiver : BroadcastReceiver() {
             ACTION_DISMISS_REFUEL -> {
                 app.expenseRepository.dismissPendingRefuel()
                 app.tripNotificationHelper.cancelRefuelNotice()
+            }
+            ACTION_DISMISS_HEADLIGHTS -> {
+                app.telemetryEngine.dismissHeadlightsAlert()
+                app.tripNotificationHelper.cancelHeadlightsAlert()
             }
         }
     }

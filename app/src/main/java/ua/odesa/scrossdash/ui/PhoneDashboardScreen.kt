@@ -119,7 +119,9 @@ fun PhoneDashboardScreen(
     onSupabaseAutoBackupChanged: (Boolean) -> Unit = {},
     onSupabaseEndpointChanged: (String, String) -> Unit = { _, _ -> },
     onSupabaseBackupNow: ((String) -> Unit) -> Unit = {},
-    onSupabaseRestoreNow: ((String) -> Unit) -> Unit = {}
+    onSupabaseRestoreNow: ((String) -> Unit) -> Unit = {},
+    onAutoUnpairCarBtChanged: (Boolean) -> Unit = {},
+    onTestUnpairSuzukiCar: () -> Unit = {}
 ) {
     val ext = LocalSCrossColors.current
     var selectedTab by remember(initialTab, tabTriggerKey) {
@@ -263,7 +265,9 @@ fun PhoneDashboardScreen(
                     onSupabaseAutoBackupChanged = onSupabaseAutoBackupChanged,
                     onSupabaseEndpointChanged = onSupabaseEndpointChanged,
                     onSupabaseBackupNow = onSupabaseBackupNow,
-                    onSupabaseRestoreNow = onSupabaseRestoreNow
+                    onSupabaseRestoreNow = onSupabaseRestoreNow,
+                    onAutoUnpairCarBtChanged = onAutoUnpairCarBtChanged,
+                    onTestUnpairSuzukiCar = onTestUnpairSuzukiCar
                 )
                 1 -> TripAnalyticsTab(
                     trips = trips,
@@ -345,7 +349,9 @@ private fun LiveDashboardTab(
     onSupabaseAutoBackupChanged: (Boolean) -> Unit,
     onSupabaseEndpointChanged: (String, String) -> Unit,
     onSupabaseBackupNow: ((String) -> Unit) -> Unit,
-    onSupabaseRestoreNow: ((String) -> Unit) -> Unit
+    onSupabaseRestoreNow: ((String) -> Unit) -> Unit,
+    onAutoUnpairCarBtChanged: (Boolean) -> Unit,
+    onTestUnpairSuzukiCar: () -> Unit
 ) {
     val ext = LocalSCrossColors.current
     val cardBorder = BorderStroke(1.dp, ext.cardBorder)
@@ -386,7 +392,9 @@ private fun LiveDashboardTab(
             onSupabaseAutoBackupChanged = onSupabaseAutoBackupChanged,
             onSupabaseEndpointChanged = onSupabaseEndpointChanged,
             onSupabaseBackupNow = onSupabaseBackupNow,
-            onSupabaseRestoreNow = onSupabaseRestoreNow
+            onSupabaseRestoreNow = onSupabaseRestoreNow,
+            onAutoUnpairCarBtChanged = onAutoUnpairCarBtChanged,
+            onTestUnpairSuzukiCar = onTestUnpairSuzukiCar
         )
     }
 
@@ -623,7 +631,7 @@ private fun LiveDashboardTab(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    val avgText = if (state.tripDistanceKm >= 0.1f && state.averageConsumption100Km > 0.1f) {
+                    val avgText = if (state.tripDistanceKm >= 0.15f && state.averageConsumption100Km > 0.1f) {
                         String.format(Locale.US, "%.1f л/100", state.averageConsumption100Km)
                     } else {
                         "— л/100"
@@ -727,7 +735,7 @@ private fun LiveDashboardTab(
                     TripStat(label = "Пробіг", value = String.format(Locale.US, "%.1f км", state.tripDistanceKm))
                     TripStat(label = "Витрата", value = String.format(Locale.US, "%.2f л", state.tripFuelUsedLiters))
                     TripStat(label = "Вартість", value = String.format(Locale.US, "%.0f грн", state.tripFuelCostUah))
-                    val avgVal = if (state.tripDistanceKm >= 0.1f) String.format(Locale.US, "%.1f л/100", state.averageConsumption100Km) else "—"
+                    val avgVal = if (state.tripDistanceKm >= 0.15f && state.averageConsumption100Km > 0.1f) String.format(Locale.US, "%.1f л/100", state.averageConsumption100Km) else "—"
                     TripStat(label = "Середня", value = avgVal)
                 }
 

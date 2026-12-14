@@ -26,12 +26,81 @@ class Elm327BluetoothManager(
     companion object {
         // Standard Serial Port Profile (SPP) UUID for Classic Bluetooth ELM327 v1.5 (PIC18F25K80)
         private val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
+
+        internal fun isInvalidPidResponse(raw: String): Boolean {
+            if (raw.isBlank()) return true
+            val upper = raw.uppercase()
+            return upper.contains("NO DATA") ||
+                upper.contains("UNABLE TO CONNECT") ||
+                upper.contains("STOPPED") ||
+                upper.contains("CAN ERROR") ||
+                upper.contains("BUS INIT: ERROR") ||
+                upper.contains("BUS BUSY") ||
+                upper.contains("ERR")
+        }
+
+        internal fun extractPayload(raw: String, modePrefix: String): String {
+            // In multiline responses, search each line for modePrefix (e.g. "410D" or "41")
+            val lines = raw.split('\n')
+            for (line in lines) {
+                val idx = line.indexOf(modePrefix)
+                if (idx >= 0) {
+                    return line.substring(idx + modePrefix.length)
+                }
+            }
+            return ""
+        }
+
+        internal fun parseSingleByteOrNull(raw: String, expectedPid: String? = null): Int? {
+            if (isInvalidPidResponse(raw)) return null
+            if (expectedPid != null) {
+                val data = extractPayload(raw, "41$expectedPid")
+                if (data.length < 2) return null
+                return data.substring(0, 2).toIntOrNull(16)
+            }
+            val hex = extractPayload(raw, "41")
+            if (hex.length < 4) return null
+            return hex.substring(2, 4).toIntOrNull(16)
+        }
+
+        internal fun parseTwoBytesOrNull(raw: String, expectedPid: String? = null): Int? {
+            if (isInvalidPidResponse(raw)) return null
+            if (expectedPid != null) {
+                val data = extractPayload(raw, "41$expectedPid")
+                if (data.length < 4) return null
+                val a = data.substring(0, 2).toIntOrNull(16) ?: return null
+                val b = data.substring(2, 4).toIntOrNull(16) ?: return null
+                return (a * 256) + b
+            }
+            val hex = extractPayload(raw, "41")
+            if (hex.length < 6) return null
+            val a = hex.substring(2, 4).toIntOrNull(16) ?: return null
+            val b = hex.substring(4, 6).toIntOrNull(16) ?: return null
+            return (a * 256) + b
+        }
+
+        internal fun parseRpmOrNull(raw: String): Int? = parseTwoBytesOrNull(raw, "0C")?.div(4)
+
+        internal fun parseMafOrNull(raw: String): Float? = parseTwoBytesOrNull(raw, "10")?.div(100f)
+
+        internal fun parseTemp(raw: String, expectedPid: String? = null): Int? {
+            val v = parseSingleByteOrNull(raw, expectedPid) ?: return null
+            return v - 40
+        }
+
+        internal fun parseVoltage(raw: String): Float? {
+            val mv = parseTwoBytesOrNull(raw, "42") ?: return null
+            return if (mv > 0) mv / 1000f else null
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var workerJob: Job? = null
+    @Volatile
     private var socket: BluetoothSocket? = null
+    @Volatile
     private var pendingDtcScan = false
+    @Volatile
     private var pendingDtcClear = false
 
     private val _pairedDevices = MutableStateFlow<List<BluetoothDevice>>(emptyList())
@@ -90,6 +159,7 @@ class Elm327BluetoothManager(
 
     fun stop() {
         workerJob?.cancel()
+        workerJob = null
         closeSocket()
         engine.updateConnectionStatus(false, false, "Відключено")
     }
@@ -133,26 +203,31 @@ class Elm327BluetoothManager(
             }
 
             // Connection with RFCOMM channel 1 reflection fallback for PIC18F25K80 clones
-            var btSocket: BluetoothSocket? = null
-            try {
-                btSocket = device.createRfcommSocketToServiceRecord(SPP_UUID)
-                btSocket.connect()
+            // Assign socket BEFORE connect() so stop() can abort a hung connect immediately
+            val activeSocket: BluetoothSocket = try {
+                currentCoroutineContext().ensureActive()
+                val primarySocket = device.createRfcommSocketToServiceRecord(SPP_UUID)
+                socket = primarySocket
+                primarySocket.connect()
+                primarySocket
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                try {
-                    btSocket?.close()
-                } catch (_: Exception) {}
+                closeSocket()
+                if (!currentCoroutineContext().isActive) throw CancellationException("OBD connect cancelled")
 
                 // Reflection fallback to channel 1
                 try {
                     val m = device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
                     val fallbackSocket = m.invoke(device, 1) as BluetoothSocket
+                    socket = fallbackSocket
                     fallbackSocket.connect()
-                    btSocket = fallbackSocket
+                    fallbackSocket
                 } catch (fallbackEx: Exception) {
+                    closeSocket()
                     throw e
                 }
             }
-            val activeSocket = btSocket ?: throw java.io.IOException("Socket initialization failed")
             socket = activeSocket
 
             val input = activeSocket.inputStream
@@ -171,7 +246,6 @@ class Elm327BluetoothManager(
 
             var baroKpa = 101
             var lastSlowPollMs = 0L
-            var cachedFuelPct: Float? = null
             var isEcuInSleep = false
             var lastValidCoolantC = 25
             var hasValidCoolant = false
@@ -194,7 +268,7 @@ class Elm327BluetoothManager(
                     engine.updateDtcCodes(parseDtcResponse(dtcResp))
                 }
 
-                // Fast loop PIDs
+                // Fast loop PIDs — abort this snapshot tick if any fast PID returns NO DATA or times out
                 val rpmRaw = sendCommand(input, output, "010C")
                 if (isIgnitionOffResponse(rpmRaw)) {
                     if (!isEcuInSleep) {
@@ -212,9 +286,19 @@ class Elm327BluetoothManager(
                     engine.updateConnectionStatus(true, false, "Підключено до Suzuki S-Cross (CAN 500k)")
                 }
 
-                val rpm = parseRpm(rpmRaw)
-                val speed = parseSingleByte(sendCommand(input, output, "010D"))
-                val parsedCoolant = parseTemp(sendCommand(input, output, "0105"))
+                val rpm = parseRpmOrNull(rpmRaw)
+                if (rpm == null) {
+                    delay(80L)
+                    continue
+                }
+
+                val speed = parseSingleByteOrNull(sendCommand(input, output, "010D"), "0D")
+                if (speed == null) {
+                    delay(80L)
+                    continue
+                }
+
+                val parsedCoolant = parseTemp(sendCommand(input, output, "0105"), "05")
                 if (parsedCoolant != null && parsedCoolant in -30..135) {
                     val isSpuriousShutdownReset = rpm == 0 && hasValidCoolant && parsedCoolant == 25 && lastValidCoolantC > 40
                     if (!isSpuriousShutdownReset) {
@@ -222,15 +306,40 @@ class Elm327BluetoothManager(
                         hasValidCoolant = true
                     }
                 }
-                val maf = parseMaf(sendCommand(input, output, "0110"))
-                val map = parseSingleByte(sendCommand(input, output, "010B")).coerceAtLeast(25)
-                val throttle = (parseSingleByte(sendCommand(input, output, "0111")) * 100f) / 255f
-                val load = (parseSingleByte(sendCommand(input, output, "0104")) * 100f) / 255f
 
-                // Medium/slow loop PIDs (every 5 seconds), retaining last valid values across fast ticks
+                val maf = parseMafOrNull(sendCommand(input, output, "0110"))
+                if (maf == null) {
+                    delay(80L)
+                    continue
+                }
+
+                val mapRaw = parseSingleByteOrNull(sendCommand(input, output, "010B"), "0B")
+                if (mapRaw == null) {
+                    delay(80L)
+                    continue
+                }
+                val map = mapRaw.coerceAtLeast(25)
+
+                val throttleByte = parseSingleByteOrNull(sendCommand(input, output, "0111"), "11")
+                if (throttleByte == null) {
+                    delay(80L)
+                    continue
+                }
+                val throttle = (throttleByte * 100f) / 255f
+
+                val loadByte = parseSingleByteOrNull(sendCommand(input, output, "0104"), "04")
+                if (loadByte == null) {
+                    delay(80L)
+                    continue
+                }
+                val load = (loadByte * 100f) / 255f
+
+                // Medium/slow loop PIDs (every 5 seconds).
+                // Pass freshFuelPct = null on fast ticks so TelemetryEngine only buffers real 5s PID 0x2F readings.
+                var freshFuelPct: Float? = null
                 if (now - lastSlowPollMs > 5000L) {
                     lastSlowPollMs = now
-                    val parsedIntake = parseTemp(sendCommand(input, output, "010F"))
+                    val parsedIntake = parseTemp(sendCommand(input, output, "010F"), "0F")
                     if (parsedIntake != null && parsedIntake in -35..120) {
                         lastValidIntakeC = parsedIntake
                     }
@@ -238,15 +347,15 @@ class Elm327BluetoothManager(
                     if (parsedVoltage != null && parsedVoltage in 8.0f..16.5f) {
                         lastValidVoltage = parsedVoltage
                     }
-                    val parsedBaro = parseSingleByte(sendCommand(input, output, "0133"))
-                    if (parsedBaro in 85..108) baroKpa = parsedBaro
+                    val parsedBaro = parseSingleByteOrNull(sendCommand(input, output, "0133"), "33")
+                    if (parsedBaro != null && parsedBaro in 85..108) baroKpa = parsedBaro
 
-                    val lambdaRaw = parseTwoBytes(sendCommand(input, output, "0144"))
-                    if (lambdaRaw > 0) lastValidLambda = lambdaRaw / 32768f
+                    val lambdaRaw = parseTwoBytesOrNull(sendCommand(input, output, "0144"), "44")
+                    if (lambdaRaw != null && lambdaRaw > 0) lastValidLambda = lambdaRaw / 32768f
 
-                    val fuelRaw = parseSingleByte(sendCommand(input, output, "012F"))
-                    if (fuelRaw in 1..255) {
-                        cachedFuelPct = (fuelRaw * 100f) / 255f
+                    val fuelRaw = parseSingleByteOrNull(sendCommand(input, output, "012F"), "2F")
+                    if (fuelRaw != null && fuelRaw in 1..255) {
+                        freshFuelPct = (fuelRaw * 100f) / 255f
                     }
                 }
 
@@ -263,31 +372,25 @@ class Elm327BluetoothManager(
                         engineLoadPct = load,
                         voltage12v = lastValidVoltage,
                         lambdaRatio = lastValidLambda,
-                        rawFuelLevelPct = cachedFuelPct,
+                        rawFuelLevelPct = freshFuelPct,
                         timestampMs = System.currentTimeMillis()
                     )
                 )
 
                 delay(80L)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            engine.onDisconnect()
+            if (currentCoroutineContext().isActive) {
+                engine.onDisconnect()
+            }
         } finally {
             closeSocket()
         }
     }
 
-    private fun isIgnitionOffResponse(raw: String): Boolean {
-        if (raw.isBlank()) return true
-        val upper = raw.uppercase()
-        return upper.contains("NO DATA") ||
-               upper.contains("UNABLE TO CONNECT") ||
-               upper.contains("STOPPED") ||
-               upper.contains("CAN ERROR") ||
-               upper.contains("BUS INIT: ERROR") ||
-               upper.contains("BUS BUSY") ||
-               upper.contains("ERR")
-    }
+    private fun isIgnitionOffResponse(raw: String): Boolean = isInvalidPidResponse(raw)
 
     private suspend fun runDemoLoop() {
         engine.updateConnectionStatus(true, true, "Демо: 1.4 BoosterJet 48V")
@@ -339,24 +442,27 @@ class Elm327BluetoothManager(
         }
     }
 
-    private fun sendCommand(
+    private suspend fun sendCommand(
         input: InputStream,
         output: OutputStream,
         cmd: String,
         waitMs: Long = 45L
     ): String {
+        currentCoroutineContext().ensureActive()
         while (input.available() > 0) input.read()
         output.write("$cmd\r".toByteArray(Charsets.US_ASCII))
         output.flush()
 
         val sb = StringBuilder()
         val deadline = System.currentTimeMillis() + 900L
-        Thread.sleep(waitMs)
+        delay(waitMs)
 
         var lastWasNewline = false
-        while (System.currentTimeMillis() < deadline) {
+        while (currentCoroutineContext().isActive && System.currentTimeMillis() < deadline) {
             if (input.available() > 0) {
-                val ch = input.read().toChar()
+                val rawByte = input.read()
+                if (rawByte < 0) break
+                val ch = rawByte.toChar()
                 if (ch == '>') break
                 if (ch == '\r' || ch == '\n') {
                     if (!lastWasNewline && sb.isNotEmpty()) {
@@ -368,52 +474,11 @@ class Elm327BluetoothManager(
                     lastWasNewline = false
                 }
             } else {
-                Thread.sleep(10L)
+                delay(10L)
             }
         }
+        currentCoroutineContext().ensureActive()
         return sb.toString().trim().uppercase()
-    }
-
-    private fun extractPayload(raw: String, modePrefix: String): String {
-        // In multiline responses, search each line for modePrefix (e.g. "41")
-        val lines = raw.split('\n')
-        for (line in lines) {
-            val idx = line.indexOf(modePrefix)
-            if (idx >= 0) {
-                return line.substring(idx + modePrefix.length)
-            }
-        }
-        return ""
-    }
-
-    private fun parseSingleByte(raw: String): Int {
-        val hex = extractPayload(raw, "41")
-        if (hex.length < 4) return 0
-        return hex.substring(2, 4).toIntOrNull(16) ?: 0
-    }
-
-    private fun parseTwoBytes(raw: String): Int {
-        val hex = extractPayload(raw, "41")
-        if (hex.length < 6) return 0
-        val a = hex.substring(2, 4).toIntOrNull(16) ?: 0
-        val b = hex.substring(4, 6).toIntOrNull(16) ?: 0
-        return (a * 256) + b
-    }
-
-    private fun parseRpm(raw: String): Int = parseTwoBytes(raw) / 4
-
-    private fun parseTemp(raw: String): Int? {
-        val hex = extractPayload(raw, "41")
-        if (hex.length < 4) return null
-        val v = hex.substring(2, 4).toIntOrNull(16) ?: return null
-        return v - 40
-    }
-
-    private fun parseMaf(raw: String): Float = parseTwoBytes(raw) / 100f
-
-    private fun parseVoltage(raw: String): Float? {
-        val mv = parseTwoBytes(raw)
-        return if (mv > 0) mv / 1000f else null
     }
 
     fun parseDtcResponse(raw: String): List<String> {

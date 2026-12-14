@@ -1,6 +1,7 @@
 package ua.odesa.scrossdash.data.log
 
 import android.content.Context
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -70,23 +71,33 @@ interface CsvLogSink {
     )
 }
 
-class TelemetryCsvLogger(private val context: Context) : CsvLogSink {
+class TelemetryCsvLogger internal constructor(
+    private val logDir: File,
+    ioDispatcher: CoroutineDispatcher
+) : CsvLogSink {
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    constructor(context: Context) : this(
+        logDir = File(context.filesDir, "logs"),
+        ioDispatcher = Dispatchers.IO.limitedParallelism(1)
+    )
 
     companion object {
         const val CSV_HEADER = "timestamp_iso,elapsed_sec,is_demo,conn_state,rpm,speed_kmh,accel_kmh_s,coolant_c,intake_c,maf_gps,map_kpa,baro_kpa,boost_bar,throttle_pct,engine_load_pct,voltage_12v,lambda,raw_fuel_pct,is_fuel_cut,instant_fuel_val,instant_fuel_unit,trip_dist_km,trip_fuel_l,avg_l_100km,tank_rem_l,tank_to_full_l,hybrid_mode,hybrid_saved_ml,eco_total,eco_accel,eco_brake,eco_cruise,care_total,care_warmup,care_lspi,care_thermal,turbo_cooldown_sec,dtc_codes,event_note"
         const val MAX_LOG_FILES = 50
+        const val SYSTEM_EVENTS_FILE_NAME = "system_events.log"
+        const val SYSTEM_EVENTS_MAX_LINES = 500
+        const val SYSTEM_EVENTS_MAX_BYTES = 100 * 1024L
         private const val FLUSH_INTERVAL_ROWS = 10
     }
 
     // Single-threaded IO dispatcher guarantees strict chronological ordering of session open / row write / close
-    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    private val ioDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
-    private val logDir = File(context.filesDir, "logs")
 
     private var activeFile: File? = null
     private var writer: PrintWriter? = null
     private var sessionStartTimeMs = 0L
+    private var lastLoggedTimestampMs = 0L
     private var rowCount = 0
     private var unwrittenBufferCount = 0
 
@@ -116,6 +127,7 @@ class TelemetryCsvLogger(private val context: Context) : CsvLogSink {
         cleanupOldLogs()
 
         sessionStartTimeMs = now
+        lastLoggedTimestampMs = now
         rowCount = 0
         unwrittenBufferCount = 0
         activeFile = file
@@ -171,22 +183,12 @@ class TelemetryCsvLogger(private val context: Context) : CsvLogSink {
         }
     }
 
-    private fun ensureWriterReadyLocked() {
-        if (writer != null && activeFile != null) return
+    private fun ensureActiveSessionWriterReadyLocked(): Boolean {
+        val target = activeFile ?: return false
+        if (writer != null) return true
         if (!logDir.exists()) logDir.mkdirs()
-        cleanupOldLogs()
 
-        val target = activeFile ?: run {
-            val now = System.currentTimeMillis()
-            sessionStartTimeMs = now
-            rowCount = 0
-            unwrittenBufferCount = 0
-            File(logDir, "scross_telemetry_${fileDateFormat.format(Date(now))}.csv").also {
-                activeFile = it
-            }
-        }
-
-        try {
+        return try {
             val alreadyExists = target.exists() && target.length() > 0L
             val pw = PrintWriter(FileWriter(target, alreadyExists))
             if (!alreadyExists) {
@@ -194,10 +196,47 @@ class TelemetryCsvLogger(private val context: Context) : CsvLogSink {
                 pw.flush()
             }
             writer = pw
+            updateStats()
+            true
         } catch (e: Exception) {
             e.printStackTrace()
+            false
         }
-        updateStats()
+    }
+
+    private fun nextMonotonicTimestampLocked(capturedNowMs: Long): Long {
+        val monotonic = maxOf(capturedNowMs, lastLoggedTimestampMs)
+        lastLoggedTimestampMs = monotonic
+        return monotonic
+    }
+
+    private fun appendSystemEventLocked(capturedNowMs: Long, eventNote: String) {
+        if (eventNote.isBlank()) return
+        try {
+            if (!logDir.exists()) logDir.mkdirs()
+            val sysFile = File(logDir, SYSTEM_EVENTS_FILE_NAME)
+            val ts = nextMonotonicTimestampLocked(capturedNowMs)
+            val line = "${isoFormat.format(Date(ts))} | $eventNote"
+
+            val existingLines = if (sysFile.exists()) {
+                sysFile.readLines().toMutableList()
+            } else {
+                mutableListOf()
+            }
+            existingLines.add(line)
+
+            // Cap at SYSTEM_EVENTS_MAX_LINES and SYSTEM_EVENTS_MAX_BYTES
+            while (existingLines.size > SYSTEM_EVENTS_MAX_LINES) {
+                existingLines.removeAt(0)
+            }
+            var content = existingLines.joinToString("\n") + "\n"
+            while (content.toByteArray(Charsets.UTF_8).size > SYSTEM_EVENTS_MAX_BYTES && existingLines.size > 1) {
+                existingLines.removeAt(0)
+                content = existingLines.joinToString("\n") + "\n"
+            }
+            sysFile.writeText(content, Charsets.UTF_8)
+        } catch (_: Exception) {
+        }
     }
 
     override fun logRow(
@@ -239,12 +278,13 @@ class TelemetryCsvLogger(private val context: Context) : CsvLogSink {
         dtcCodes: List<String>,
         eventNote: String
     ) {
-        val now = System.currentTimeMillis()
+        val capturedNow = System.currentTimeMillis()
         scope.launch {
             synchronized(this@TelemetryCsvLogger) {
-                ensureWriterReadyLocked()
+                if (!ensureActiveSessionWriterReadyLocked()) return@launch
                 val w = writer ?: return@launch
-                val elapsedSec = if (sessionStartTimeMs > 0) ((now - sessionStartTimeMs) / 1000f) else 0f
+                val now = nextMonotonicTimestampLocked(capturedNow)
+                val elapsedSec = if (sessionStartTimeMs > 0) ((now - sessionStartTimeMs).coerceAtLeast(0L) / 1000f) else 0f
                 val dtcJoined = if (dtcCodes.isEmpty()) "" else dtcCodes.joinToString(";")
 
                 val row = buildString {
@@ -303,46 +343,37 @@ class TelemetryCsvLogger(private val context: Context) : CsvLogSink {
     }
 
     override fun logEvent(eventNote: String) {
-        logRow(
-            isDemo = false,
-            connState = "",
-            rpm = 0,
-            speedKmh = 0,
-            accelKmhPerSec = 0f,
-            coolantC = 0,
-            intakeC = 0,
-            mafGps = 0f,
-            mapKpa = 0,
-            baroKpa = 0,
-            boostBar = 0f,
-            throttlePct = 0f,
-            engineLoadPct = 0f,
-            voltage12v = 0f,
-            lambda = 1f,
-            rawFuelPct = null,
-            isFuelCut = false,
-            instantFuelVal = "",
-            instantFuelUnit = "",
-            tripDistKm = 0f,
-            tripFuelL = 0f,
-            avgL100km = 0f,
-            tankRemL = 0f,
-            tankToFullL = 0f,
-            hybridMode = "",
-            hybridSavedMl = 0,
-            ecoTotal = 0,
-            ecoAccel = 0,
-            ecoBrake = 0,
-            ecoCruise = 0,
-            careTotal = 0,
-            careWarmup = 0,
-            careLspi = 0,
-            careThermal = 0,
-            turboCooldownSec = 0,
-            dtcCodes = emptyList(),
-            eventNote = eventNote
-        )
+        val capturedNow = System.currentTimeMillis()
+        scope.launch {
+            synchronized(this@TelemetryCsvLogger) {
+                // Never start a new scross_telemetry_*.csv file when no trip session is open
+                if (activeFile == null) {
+                    appendSystemEventLocked(capturedNow, eventNote)
+                    return@launch
+                }
+                if (!ensureActiveSessionWriterReadyLocked()) {
+                    appendSystemEventLocked(capturedNow, eventNote)
+                    return@launch
+                }
+                val w = writer ?: return@launch
+                val now = nextMonotonicTimestampLocked(capturedNow)
+                val elapsedSec = if (sessionStartTimeMs > 0) ((now - sessionStartTimeMs).coerceAtLeast(0L) / 1000f) else 0f
+                val row = buildString {
+                    append(isoFormat.format(Date(now))).append(',')
+                    append(String.format(Locale.US, "%.2f", elapsedSec)).append(',')
+                    append("false,,0,0,0.00,0,0,0.00,0,0,0.00,0.0,0.0,0.00,1.000,,false,,,0.00,0.000,0.00,0.0,0.0,,0,0,0,0,0,0,0,0,0,0,,")
+                    append(eventNote)
+                }
+                w.println(row)
+                rowCount++
+                w.flush()
+                unwrittenBufferCount = 0
+                updateStats()
+            }
+        }
     }
+
+    fun getSystemEventsLogFile(): File = File(logDir, SYSTEM_EVENTS_FILE_NAME)
 
     @Synchronized
     override fun flush() {

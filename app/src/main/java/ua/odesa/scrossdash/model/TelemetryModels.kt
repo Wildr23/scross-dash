@@ -83,8 +83,12 @@ data class DashboardState(
     val speedKmh: Int = 0,
     val dtcCodes: List<String> = emptyList(),
     val fuelHistory: List<Float> = emptyList(),
-    val headlightsAlert: Boolean = false
-)
+    val headlightsAlert: Boolean = false,
+    val headlightsAlertReason: String = ""
+) {
+    val headlightsAlertActive: Boolean
+        get() = headlightsAlert
+}
 
 data class AppSettings(
     val selectedDeviceMac: String = "",
@@ -113,5 +117,7 @@ data class AppSettings(
     val supabaseEmail: String = "",
     val supabaseUserId: String = "",
     val supabaseAutoBackupEnabled: Boolean = true,
-    val supabaseLastSyncMs: Long = 0L
+    val supabaseLastSyncMs: Long = 0L,
+    val autoUnpairCarBtOnDisconnect: Boolean = false,
+    val lastAutoUnpairStatus: String = ""
 )

@@ -6,6 +6,8 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import androidx.car.app.notification.CarAppExtender
+import androidx.car.app.notification.CarNotificationManager
 import androidx.core.app.NotificationCompat
 import ua.odesa.scrossdash.MainActivity
 import ua.odesa.scrossdash.R
@@ -19,10 +21,13 @@ class TripNotificationHelper(private val context: Context) {
 
     companion object {
         const val SUMMARY_CHANNEL_ID = "scross_trip_summary_channel"
+        const val HEADLIGHTS_CHANNEL_ID = "scross_headlights_alert_channel"
         const val SUMMARY_NOTIFICATION_ID = 4802
         const val REFUEL_NOTIFICATION_ID = 4803
+        const val HEADLIGHTS_NOTIFICATION_ID = 4806
         private const val REFUEL_CONFIRM_REQ_CODE = 4804
         private const val REFUEL_DISMISS_REQ_CODE = 4805
+        private const val HEADLIGHTS_DISMISS_REQ_CODE = 4807
         const val EXTRA_INITIAL_TAB = "extra_initial_tab"
     }
 
@@ -162,6 +167,78 @@ class TripNotificationHelper(private val context: Context) {
         try {
             val manager = context.getSystemService(NotificationManager::class.java)
             manager?.cancel(REFUEL_NOTIFICATION_ID)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun ensureHeadlightsChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                HEADLIGHTS_CHANNEL_ID,
+                "Нагадування про ближнє світло",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Попередження про увімкнення ближнього світла у сутінках або вночі"
+                setShowBadge(true)
+            }
+            val manager = context.getSystemService(NotificationManager::class.java)
+            manager?.createNotificationChannel(channel)
+        }
+    }
+
+    fun postHeadlightsCarAlert(reason: String = "Сутінки • Слабке освітлення") {
+        try {
+            ensureHeadlightsChannel()
+
+            val dismissIntent = Intent(context, RefuelActionReceiver::class.java).apply {
+                action = RefuelActionReceiver.ACTION_DISMISS_HEADLIGHTS
+            }
+            val dismissPendingIntent = PendingIntent.getBroadcast(
+                context,
+                HEADLIGHTS_DISMISS_REQ_CODE,
+                dismissIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+
+            val safeReason = reason.ifBlank { "Сутінки • Слабке освітлення" }
+            val carExtender = CarAppExtender.Builder()
+                .setImportance(NotificationManager.IMPORTANCE_HIGH)
+                .setContentTitle("УВІМКНІТЬ БЛИЖНЄ СВІТЛО")
+                .setContentText(safeReason)
+                .setSmallIcon(R.drawable.ic_stat_scross)
+                .addAction(0, "Фари увімкнено", dismissPendingIntent)
+                .build()
+
+            val builder = NotificationCompat.Builder(context, HEADLIGHTS_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat_scross)
+                .setContentTitle("УВІМКНІТЬ БЛИЖНЄ СВІТЛО")
+                .setContentText(safeReason)
+                .setCategory(NotificationCompat.CATEGORY_NAVIGATION)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .addAction(0, "Фари увімкнено", dismissPendingIntent)
+                .extend(carExtender)
+
+            try {
+                CarNotificationManager.from(context).notify(HEADLIGHTS_NOTIFICATION_ID, builder)
+            } catch (_: Exception) {
+                val manager = context.getSystemService(NotificationManager::class.java)
+                manager?.notify(HEADLIGHTS_NOTIFICATION_ID, builder.build())
+            }
+        } catch (_: SecurityException) {
+            // POST_NOTIFICATIONS permission not granted on Android 13+
+        } catch (_: Exception) {
+        }
+    }
+
+    fun cancelHeadlightsAlert() {
+        try {
+            CarNotificationManager.from(context).cancel(HEADLIGHTS_NOTIFICATION_ID)
+        } catch (_: Exception) {
+        }
+        try {
+            val manager = context.getSystemService(NotificationManager::class.java)
+            manager?.cancel(HEADLIGHTS_NOTIFICATION_ID)
         } catch (_: Exception) {
         }
     }

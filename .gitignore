@@ -6,14 +6,17 @@ captures/
 .externalNativeBuild/
 .cxx/
 
-# Local SDK / machine config
+# Local SDK / machine config & signing secrets
 local.properties
+keystore.properties
+.env
+.env.*
 
 # IDE files
 *.iml
 .idea/
 
-# Binaries, signing keys & telemetry dumps
+# Binaries, signing keys, exports & telemetry dumps
 *.apk
 *.ap_
 *.aab
@@ -21,9 +24,16 @@ local.properties
 *.class
 *.jks
 *.keystore
+*.p12
+*.pem
 *.log
 *.csv
 *.zip
+*.pdf
+*.hprof
+screenshots/
+/*.png
+/*.jpg
 
 # OS files
 .DS_Store

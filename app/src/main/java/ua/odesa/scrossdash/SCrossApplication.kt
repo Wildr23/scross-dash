@@ -34,6 +34,19 @@ import ua.odesa.scrossdash.service.HaSyncResult
 import ua.odesa.scrossdash.service.HomeAssistantSyncClient
 import ua.odesa.scrossdash.service.ParkingLocationHelper
 import ua.odesa.scrossdash.service.TripNotificationHelper
+import java.util.concurrent.atomic.AtomicBoolean
+
+internal class SingleHaPushGuard(private val onPush: () -> Unit) {
+    private val pushed = AtomicBoolean(false)
+
+    fun tryPush(): Boolean {
+        if (pushed.compareAndSet(false, true)) {
+            onPush()
+            return true
+        }
+        return false
+    }
+}
 
 class SCrossApplication : Application() {
     companion object {
@@ -42,6 +55,17 @@ class SCrossApplication : Application() {
 
     private val networkScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var supabaseDebounceJob: Job? = null
+
+    @Volatile
+    var isAndroidAutoDashboardForeground: Boolean = false
+        private set
+
+    fun setAndroidAutoDashboardForeground(foreground: Boolean) {
+        isAndroidAutoDashboardForeground = foreground
+        if (foreground) {
+            tripNotificationHelper.cancelHeadlightsAlert()
+        }
+    }
 
     lateinit var settingsRepository: SettingsRepository
         private set
@@ -104,30 +128,36 @@ class SCrossApplication : Application() {
             tripRepo = tripRepository,
             csvLogger = csvLogger,
             onTripFinalized = { trip ->
-                var pushedForParkingSource = false
+                val haSyncEnabled = settingsRepository.settings.value.haSyncEnabled
+                val haPushGuard = SingleHaPushGuard {
+                    pushTelemetryToHomeAssistant(lastTrip = trip, markPendingOnFailure = true)
+                }
+                var haTimeoutJob: Job? = null
+                if (haSyncEnabled) {
+                    haTimeoutJob = networkScope.launch {
+                        delay(1500L)
+                        haPushGuard.tryPush()
+                    }
+                }
                 if (settingsRepository.settings.value.autoParkingEnabled) {
                     ParkingLocationHelper.captureBestParkingLocation(
                         context = this,
                         onSaved = { lat, lng, source ->
                             settingsRepository.saveParkingLocation(lat, lng, trip.endTimeMs)
                             csvLogger.logEvent("PARKING_PIN_SAVED:$source")
-                            if (settingsRepository.settings.value.haSyncEnabled) {
-                                pushedForParkingSource = true
-                                pushTelemetryToHomeAssistant(lastTrip = trip, markPendingOnFailure = true)
+                            if (haSyncEnabled && haPushGuard.tryPush()) {
+                                haTimeoutJob?.cancel()
                             }
                         },
                         onFailed = { reason ->
                             csvLogger.logEvent("PARKING_PIN_SKIPPED:$reason")
+                            if (haSyncEnabled && haPushGuard.tryPush()) {
+                                haTimeoutJob?.cancel()
+                            }
                         }
                     )
                 }
                 tripNotificationHelper.postArrivalSummary(trip)
-                if (settingsRepository.settings.value.haSyncEnabled && !pushedForParkingSource) {
-                    networkScope.launch {
-                        delay(1500L)
-                        pushTelemetryToHomeAssistant(lastTrip = trip, markPendingOnFailure = true)
-                    }
-                }
                 scheduleSupabaseAutoBackup()
             },
             expenseStore = expenseRepository,
@@ -135,6 +165,13 @@ class SCrossApplication : Application() {
             onCarLocationSampleRequested = {
                 if (settingsRepository.settings.value.autoParkingEnabled) {
                     ParkingLocationHelper.updateCachedCarLocation(this)
+                }
+            },
+            onHeadlightsAlertChanged = { active, reason ->
+                if (active && !isAndroidAutoDashboardForeground) {
+                    tripNotificationHelper.postHeadlightsCarAlert(reason)
+                } else if (!active) {
+                    tripNotificationHelper.cancelHeadlightsAlert()
                 }
             }
         )
